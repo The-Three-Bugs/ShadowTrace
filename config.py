@@ -4,6 +4,7 @@ Member 4 Security: Separates dev/prod settings, no hardcoded secrets.
 """
 import os
 import secrets
+from datetime import timedelta
 
 
 _ALLOWED_DOTENV_KEYS = frozenset({
@@ -18,6 +19,7 @@ _ALLOWED_DOTENV_KEYS = frozenset({
     'SMTP_EMAIL',
     'SMTP_APP_PASSWORD',
     'SHADOWTRACE_OTP_KEY',
+    'ADMIN_INITIAL_PASSWORD',
 })
 
 
@@ -75,15 +77,16 @@ class Config:
         os.path.join(os.path.dirname(os.path.abspath(__file__)), 'backups')
     )
 
-    # Upload size limit: 16 MB
-    MAX_CONTENT_LENGTH = int(os.environ.get('MAX_CONTENT_LENGTH', 1024 * 1024 * 1024))
+    # Upload size limit: 16 MB (ST-BB-009)
+    MAX_CONTENT_LENGTH = int(os.environ.get('MAX_CONTENT_LENGTH', 16 * 1024 * 1024))
 
     # Allowed file extensions for uploads
     ALLOWED_EXTENSIONS = {'csv'}
 
-    # Session cookie security
+    # Session cookie & lifetime security (ST-BB-005)
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = 'Lax'
+    PERMANENT_SESSION_LIFETIME = timedelta(hours=8)
 
 
 class DevelopmentConfig(Config):

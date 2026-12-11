@@ -2,21 +2,15 @@ import os
 import io
 import csv
 import re
+import html
 import uuid
-import hashlib
-from flask import Flask, render_template, request, jsonify, send_file, Response, after_this_request
-import hashlib
-from datetime import datetime, timedelta
-from flask import Flask, render_template, request, jsonify, Response
 import time
-from flask import Flask, render_template, request, jsonify, Response
 import hashlib
-import uuid
 import secrets
-import time
 from functools import wraps
 from datetime import datetime, timedelta
-from flask import Flask, render_template, request, jsonify, send_file, Response, session
+from urllib.parse import unquote, urlparse
+from flask import Flask, render_template, request, jsonify, send_file, Response, session, g
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 from database import init_db, get_db_connection
@@ -41,6 +35,21 @@ for _folder in [cfg.UPLOAD_FOLDER, cfg.REPORTS_FOLDER, cfg.BACKUPS_FOLDER]:
 # ── Security helpers ─────────────────────────────────────────────────────────
 
 ALLOWED_EXTENSIONS = {'csv'}
+ADMIN_ROLES = ('Admin', 'Administrator')
+ANALYST_ROLES = ('Admin', 'Administrator', 'Analyst')
+USERNAME_REGEX = re.compile(r'^[A-Za-z0-9._-]{3,32}$')
+
+_PUBLIC_API_PATHS = frozenset({
+    '/api/auth/login',
+    '/api/auth/login/mfa',
+    '/api/auth/login/send-otp',
+    '/api/auth/logout',
+    '/api/auth/csrf-token',
+    '/api/auth/forgot-password/lookup',
+    '/api/auth/forgot-password/request',
+    '/api/auth/forgot-password/verify-code',
+    '/api/auth/forgot-password/reset',
+})
 
 def allowed_file(filename: str) -> bool:
     """Only allow .csv uploads. Case-insensitive."""
@@ -51,46 +60,131 @@ def safe_filename(original: str) -> str:
     ext = original.rsplit('.', 1)[-1].lower() if '.' in original else 'bin'
     return f"{uuid.uuid4().hex}.{ext}"
 
+def is_within_directory(base_dir: str, target_path: str) -> bool:
+    """Safely verify that target_path resides inside base_dir (ST-BB-018)."""
+    try:
+        abs_base = os.path.realpath(base_dir)
+        abs_target = os.path.realpath(target_path)
+        return os.path.commonpath([abs_base, abs_target]) == abs_base
+    except (ValueError, OSError):
+        return False
+
 def sanitize_csv_field(value) -> str:
     """
-    Prevent CSV formula injection (Excel / Google Sheets).
-    Strip leading =, +, -, @ characters that trigger formula execution.
+    Prevent CSV formula injection (Excel / Google Sheets) (ST-BB-016).
+    Prefix leading formula triggers even when preceded by whitespace or newlines.
     """
     s = str(value) if value is not None else ''
-    if s and s[0] in ('=', '+', '-', '@', '\t', '\r'):
+    stripped = s.lstrip(' \t\r\n')
+    if (s and s[0] in ('=', '+', '-', '@', '\t', '\r', '\n')) or (stripped and stripped[0] in ('=', '+', '-', '@')):
         s = "'" + s
     return s
 
+def validate_username_format(username: str):
+    if not username or not USERNAME_REGEX.fullmatch(username):
+        return False, 'Username must be 3–32 characters using only letters, numbers, dots, underscores, or hyphens.'
+    return True, ''
+
+def _ensure_csrf_token() -> str:
+    tok = session.get('csrf_token')
+    if not tok:
+        tok = secrets.token_urlsafe(32)
+        session['csrf_token'] = tok
+    return tok
+
+@app.context_processor
+def inject_csrf_token():
+    return {'csrf_token': _ensure_csrf_token()}
+
+@app.after_request
 def add_security_headers(response):
-    """Attach security headers to every response (Member 4 — SECURITY4)."""
+    """Unified security headers (ST-BB-012): strict CSP, no wildcard CORS, HSTS in production."""
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
-    response.headers['X-XSS-Protection'] = '1; mode=block'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+    response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()'
     response.headers['Content-Security-Policy'] = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com; "
+        "script-src 'self' https://cdn.jsdelivr.net https://unpkg.com; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
         "img-src 'self' data:; "
-        "connect-src 'self';"
+        "media-src 'self'; "
+        "connect-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'self'; "
+        "form-action 'self';"
     )
+    if os.environ.get('FLASK_ENV', '').lower() == 'production':
+        response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
     return response
 
-app.after_request(add_security_headers)
-
-# Secure Session Configuration & Environment Variable Validation
+# Secure Session Configuration & Environment Variable Validation (ST-BB-005)
 app.secret_key = os.environ.get('FLASK_SECRET_KEY') or os.environ.get('SECRET_KEY')
 if not app.secret_key:
-    if os.environ.get('FLASK_ENV') == 'production':
+    if os.environ.get('FLASK_ENV', '').lower() == 'production':
         raise RuntimeError("CRITICAL: FLASK_SECRET_KEY environment variable is missing in production!")
     app.secret_key = secrets.token_hex(32)
 
+EVIDENCE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'instance', 'evidence')
+os.makedirs(EVIDENCE_DIR, exist_ok=True)
+
+# Bounded in-memory fast rate limiting tracker (ST-BB-009)
+request_timestamps = {}
+_MAX_RATE_ENTRIES = 5000
+
+def check_rate_limit(key, limit_seconds=0.2):
+    now = time.time()
+    if len(request_timestamps) > _MAX_RATE_ENTRIES:
+        cutoff = now - 300
+        for k in [k for k, ts in request_timestamps.items() if ts < cutoff]:
+            request_timestamps.pop(k, None)
+    last = request_timestamps.get(key, 0)
+    if now - last < limit_seconds:
+        return False
+    request_timestamps[key] = now
+    return True
+
+def _get_live_authenticated_user():
+    """Verify active session against SQLite user row & session_version (ST-BB-005)."""
+    uid = session.get('user_id')
+    if not uid:
+        return None
+    if hasattr(g, '_auth_user_checked'):
+        return g._auth_user
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT id, username, role, email, mfa_enabled, session_version FROM users WHERE id = ?', (uid,))
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        session.clear()
+        g._auth_user_checked = True
+        g._auth_user = None
+        return None
+    sess_ver = session.get('session_version')
+    db_ver = row['session_version'] if 'session_version' in row.keys() else 1
+    if sess_ver is not None and sess_ver != db_ver:
+        session.clear()
+        g._auth_user_checked = True
+        g._auth_user = None
+        return None
+    user_dict = dict(row)
+    # Sync live DB role/username into session to eliminate stale privilege escalation
+    session['role'] = user_dict['role']
+    session['username'] = user_dict['username']
+    g._auth_user_checked = True
+    g._auth_user = user_dict
+    return user_dict
 
 @app.before_request
-def block_sensitive_file_access():
-    """Block HTTP access to .env, hidden dotfiles, git metadata, databases, and source files."""
-    from urllib.parse import unquote
+def security_request_guard():
+    """
+    1. Block sensitive files (.env, .git, .db, source files).
+    2. Enforce default-deny authentication on all /api/* routes (ST-BB-001).
+    3. Enforce CSRF & Origin verification on authenticated state-changing requests (ST-BB-006).
+    """
     raw_path = unquote(request.path or '').replace('\\', '/').lower()
     segments = [seg for seg in raw_path.split('/') if seg]
     blocked_names = {
@@ -104,25 +198,37 @@ def block_sensitive_file_access():
             log_security_event('SENSITIVE_FILE_ACCESS_BLOCKED', 'High', f'Blocked request to sensitive path: {request.path}', client_ip)
             return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'Access denied.'}}), 403
 
-app.config.update(
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE='Lax',
-    SESSION_COOKIE_SECURE=False # Set to True in production HTTPS deployment
-)
+    if not request.path.startswith('/api/'):
+        return None
 
-EVIDENCE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'instance', 'evidence')
-os.makedirs(EVIDENCE_DIR, exist_ok=True)
+    # Validate Origin header on state-changing requests to block cross-origin CSRF
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        origin = request.headers.get('Origin')
+        if origin:
+            parsed_origin = urlparse(origin)
+            if parsed_origin.netloc and parsed_origin.netloc.lower() != request.host.lower():
+                log_security_event('CSRF_ORIGIN_BLOCKED', 'High', f'Cross-origin {request.method} blocked from {origin}', request.remote_addr or 'unknown')
+                return jsonify({'ok': False, 'error': {'code': 'CSRF_FORBIDDEN', 'message': 'Cross-origin request blocked.'}}), 403
 
-# In-memory rate limiting tracker
-request_timestamps = {}
+    # Default-deny authentication on all non-public /api/* routes (ST-BB-001)
+    if request.path not in _PUBLIC_API_PATHS:
+        live_user = _get_live_authenticated_user()
+        if not live_user:
+            return jsonify({
+                'ok': False,
+                'error': {
+                    'code': 'UNAUTHENTICATED',
+                    'message': 'Authentication required. Please log in.'
+                }
+            }), 401
 
-def check_rate_limit(key, limit_seconds=0.2):
-    now = time.time()
-    last = request_timestamps.get(key, 0)
-    if now - last < limit_seconds:
-        return False
-    request_timestamps[key] = now
-    return True
+        # Enforce CSRF synchronizer token on authenticated state-changing requests (ST-BB-006)
+        if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            expected_csrf = session.get('csrf_token', '')
+            provided_csrf = (request.headers.get('X-CSRF-Token') or '').strip()
+            if not expected_csrf or not provided_csrf or not secrets.compare_digest(expected_csrf, provided_csrf):
+                log_security_event('CSRF_TOKEN_INVALID', 'High', f'Invalid/missing CSRF token on {request.method} {request.path}', request.remote_addr or 'unknown')
+                return jsonify({'ok': False, 'error': {'code': 'CSRF_INVALID', 'message': 'Invalid or missing CSRF token. Refresh the page and retry.'}}), 403
 
 def log_security_event(event_type, severity='Medium', details='', client_ip='unknown'):
     try:
@@ -136,16 +242,6 @@ def log_security_event(event_type, severity='Medium', details='', client_ip='unk
         conn.close()
     except Exception as e:
         print(f"Audit log error: {e}")
-
-@app.after_request
-def add_security_headers(response):
-    response.headers['X-Content-Type-Options'] = 'nosniff'
-    response.headers['X-Frame-Options'] = 'SAMEORIGIN'
-    response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
-    response.headers['Access-Control-Allow-Origin'] = '*'
-    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PATCH, OPTIONS'
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
-    return response
 
 def is_api_request():
     """Determine if the request expects JSON or is targeting an API route."""
@@ -214,45 +310,83 @@ def internal_server_error(e):
         return jsonify({'ok': False, 'error': {'code': 'INTERNAL_SERVER_ERROR', 'message': 'An internal server error occurred.'}}), 500
     return render_template('error.html', code=500, title='Internal Server Error', description=msg), 500
 
-@app.route('/api/security/audit-logs', methods=['GET'])
-def get_security_audit_logs():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('SELECT * FROM security_audit_logs ORDER BY id DESC LIMIT 50')
-    rows = cursor.fetchall()
-    logs = [dict(r) for r in rows]
-    conn.close()
-    return jsonify({'ok': True, 'data': logs})
-
 # Initialize DB on startup
 init_db()
 
-# Login throttling store
-login_attempts_store = {}
+# ── SQLite-backed Persistent Rate Limiting & Throttling (ST-BB-004, ST-BB-017) ──
 
-def check_throttle(key):
+def _ensure_rate_limits_table(cursor):
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS auth_rate_limits (
+            rate_key TEXT PRIMARY KEY,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            window_start REAL NOT NULL DEFAULT 0,
+            locked_until REAL NOT NULL DEFAULT 0
+        )
+    ''')
+
+def check_throttle(key, window_seconds=300):
     now = time.time()
-    record = login_attempts_store.get(key)
-    if record and record['lockout_until'] > now:
-        return False, int(record['lockout_until'] - now)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    _ensure_rate_limits_table(cursor)
+    cursor.execute('SELECT attempts, window_start, locked_until FROM auth_rate_limits WHERE rate_key = ?', (key,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        return True, 0
+    if row['locked_until'] > now:
+        rem = max(1, int(row['locked_until'] - now))
+        conn.close()
+        return False, rem
+    # Reset stale or expired lockout counter (fixes ST-BB-017 permanent re-lock)
+    if (row['locked_until'] > 0 and row['locked_until'] <= now) or (now - row['window_start'] > window_seconds):
+        cursor.execute('DELETE FROM auth_rate_limits WHERE rate_key = ?', (key,))
+        conn.commit()
+    conn.close()
     return True, 0
 
-def record_failed_attempt(key):
+def record_failed_attempt(key, max_attempts=5, lockout_seconds=60, window_seconds=300):
     now = time.time()
-    record = login_attempts_store.get(key, {'count': 0, 'lockout_until': 0})
-    record['count'] += 1
-    if record['count'] >= 5:
-        record['lockout_until'] = now + 60
-    login_attempts_store[key] = record
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    _ensure_rate_limits_table(cursor)
+    cursor.execute('SELECT attempts, window_start, locked_until FROM auth_rate_limits WHERE rate_key = ?', (key,))
+    row = cursor.fetchone()
+    if not row or (now - row['window_start'] > window_seconds) or (row['locked_until'] > 0 and row['locked_until'] <= now):
+        attempts = 1
+        window_start = now
+    else:
+        attempts = row['attempts'] + 1
+        window_start = row['window_start']
+    locked_until = (now + lockout_seconds) if attempts >= max_attempts else 0
+    cursor.execute('''
+        INSERT INTO auth_rate_limits (rate_key, attempts, window_start, locked_until)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(rate_key) DO UPDATE SET
+            attempts = excluded.attempts,
+            window_start = excluded.window_start,
+            locked_until = excluded.locked_until
+    ''', (key, attempts, window_start, locked_until))
+    # Opportunistic pruning so table stays bounded
+    if len(key) % 7 == 0:
+        cursor.execute('DELETE FROM auth_rate_limits WHERE locked_until < ? AND window_start < ?', (now, now - 7200))
+    conn.commit()
+    conn.close()
+    return attempts, int(locked_until - now) if locked_until > now else 0
 
 def clear_throttle(key):
-    if key in login_attempts_store:
-        del login_attempts_store[key]
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    _ensure_rate_limits_table(cursor)
+    cursor.execute('DELETE FROM auth_rate_limits WHERE rate_key = ?', (key,))
+    conn.commit()
+    conn.close()
 
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if not session.get('user_id'):
+        if not _get_live_authenticated_user():
             return jsonify({
                 'ok': False,
                 'error': {
@@ -267,7 +401,8 @@ def role_required(allowed_roles):
     def decorator(f):
         @wraps(f)
         def decorated(*args, **kwargs):
-            if not session.get('user_id'):
+            user = _get_live_authenticated_user()
+            if not user:
                 return jsonify({
                     'ok': False,
                     'error': {
@@ -275,8 +410,7 @@ def role_required(allowed_roles):
                         'message': 'Authentication required. Please log in.'
                     }
                 }), 401
-            user_role = session.get('role')
-            if user_role not in allowed_roles:
+            if user['role'] not in allowed_roles:
                 return jsonify({
                     'ok': False,
                     'error': {
@@ -287,6 +421,21 @@ def role_required(allowed_roles):
             return f(*args, **kwargs)
         return decorated
     return decorator
+
+@app.route('/api/auth/csrf-token', methods=['GET'])
+def api_csrf_token():
+    return jsonify({'ok': True, 'data': {'csrf_token': _ensure_csrf_token()}})
+
+@app.route('/api/security/audit-logs', methods=['GET'])
+@role_required(ADMIN_ROLES)
+def get_security_audit_logs():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM security_audit_logs ORDER BY id DESC LIMIT 50')
+    rows = cursor.fetchall()
+    logs = [dict(r) for r in rows]
+    conn.close()
+    return jsonify({'ok': True, 'data': logs})
 
 def calculate_sha256_from_stream(stream):
     hasher = hashlib.sha256()
@@ -310,23 +459,26 @@ def index():
 
 @app.route('/api/auth/login', methods=['POST'])
 def api_login():
-    data = request.get_json(silent=True) or request.form
-    username = data.get('username', '').strip()
-    password = data.get('password', '').strip()
-    
+    data = request.get_json(silent=True) or {}
+    username = (data.get('username') or '').strip()
+    password = (data.get('password') or '').strip()
+
     client_ip = request.remote_addr or 'unknown'
-    throttle_key = f"{client_ip}_{username}"
-    
-    allowed, retry_in = check_throttle(throttle_key)
-    if not allowed:
-        return jsonify({
-            'ok': False,
-            'error': {
-                'code': 'TOO_MANY_REQUESTS',
-                'message': f'Too many failed login attempts. Please try again in {retry_in} seconds.'
-            }
-        }), 429
-        
+    ip_throttle_key = f"login_ip:{client_ip}"
+    acct_throttle_key = f"login:{client_ip}:{username.lower()}"
+
+    for tkey in (ip_throttle_key, acct_throttle_key):
+        allowed, retry_in = check_throttle(tkey, window_seconds=300)
+        if not allowed:
+            return jsonify({
+                'ok': False,
+                'error': {
+                    'code': 'TOO_MANY_REQUESTS',
+                    'retry_after': retry_in,
+                    'message': f'Too many failed login attempts. Please try again in {retry_in} seconds.'
+                }
+            }), 429
+
     if not username or not password:
         return jsonify({
             'ok': False,
@@ -335,69 +487,65 @@ def api_login():
                 'message': 'Username and password are required.'
             }
         }), 400
-        
+
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute('SELECT * FROM users WHERE username = ?', (username,))
     user = cursor.fetchone()
-    
+
     if not user or not check_password_hash(user['password_hash'], password):
-        record_failed_attempt(throttle_key)
+        record_failed_attempt(acct_throttle_key, max_attempts=5, lockout_seconds=60, window_seconds=300)
+        record_failed_attempt(ip_throttle_key, max_attempts=20, lockout_seconds=300, window_seconds=300)
         log_security_event('LOGIN_FAILED', 'Medium', f'Failed login attempt for username: {username}', client_ip)
-        err_msg = 'Invalid username or password.'
-        if user:
-            cursor.execute('''
-                SELECT password_hash, changed_at FROM password_history
-                WHERE user_id = ? AND changed_at >= datetime('now', '-30 days')
-                ORDER BY id DESC
-            ''', (user['id'],))
-            for hist in cursor.fetchall():
-                if check_password_hash(hist['password_hash'], password):
-                    try:
-                        changed_dt = datetime.fromisoformat(str(hist['changed_at']).replace('Z', ''))
-                        days_ago = max(0, (datetime.utcnow() - changed_dt).days)
-                        when_str = 'today' if days_ago == 0 else f'{days_ago} day{"s" if days_ago != 1 else ""} ago'
-                        err_msg = f'Incorrect password — this is an old password that was changed {when_str}.'
-                    except Exception:
-                        err_msg = 'Incorrect password — this is an old password that was recently changed.'
-                    break
         conn.close()
+        # Uniform error response: never reveal account existence or password history (ST-BB-011)
         return jsonify({
             'ok': False,
             'error': {
                 'code': 'INVALID_CREDENTIALS',
-                'message': err_msg
+                'message': 'Invalid username or password.'
             }
         }), 401
-        
+
     conn.close()
-    clear_throttle(throttle_key)
+    clear_throttle(acct_throttle_key)
 
     # Check if MFA is enabled for this user
     if user['mfa_enabled']:
         has_totp = bool(user['totp_secret'])
         has_email = bool(user['email'])
+        session.clear()
         session['pending_mfa_user_id'] = user['id']
+        csrf_tok = _ensure_csrf_token()
         return jsonify({
             'ok': True,
             'data': {
                 'mfa_required': True,
                 'username': user['username'],
-                'methods': {'totp': has_totp, 'email': has_email}
+                'csrf_token': csrf_tok,
+                'methods': {
+                    'totp': has_totp,
+                    'email': has_email,
+                    'masked_email': mask_email(user['email'])
+                }
             }
         })
 
-    # Session security: regenerate session
-    session.regenerate = True if hasattr(session, 'regenerate') else None
+    # Session security: clear pre-auth session to prevent fixation and enable expiry (ST-BB-005)
+    session.clear()
+    session.permanent = True
     session['user_id'] = user['id']
     session['username'] = user['username']
     session['role'] = user['role']
-    
+    session['session_version'] = user['session_version'] if 'session_version' in user.keys() else 1
+    csrf_tok = _ensure_csrf_token()
+
     log_security_event('LOGIN_SUCCESS', 'Low', f'Successful login for username: {username} (Role: {user["role"]})', client_ip)
-    
+
     return jsonify({
         'ok': True,
         'data': {
+            'csrf_token': csrf_tok,
             'user': {
                 'id': user['id'],
                 'username': user['username'],
@@ -408,11 +556,32 @@ def api_login():
     })
 
 
+def mask_email(email: str) -> str:
+    """Mask email in compact format like em********om."""
+    email = (email or '').strip()
+    if not email:
+        return ''
+    if len(email) <= 4:
+        return email[0] + '****'
+    return f"{email[:2]}********{email[-2:]}"
+
+
 @app.route('/api/auth/login/send-otp', methods=['POST'])
 def api_login_send_otp():
     uid = session.get('pending_mfa_user_id')
     if not uid:
         return jsonify({'ok': False, 'error': {'code': 'NO_PENDING_MFA', 'message': 'No pending MFA login session.'}}), 400
+
+    client_ip = request.remote_addr or 'unknown'
+    cd_key = f"otp_cd:login:{uid}"
+    hr_key = f"otp_hr:login:{uid}:{client_ip}"
+    ok_cd, rem_cd = check_throttle(cd_key, window_seconds=60)
+    if not ok_cd:
+        return jsonify({'ok': False, 'error': {'code': 'RATE_LIMIT_EXCEEDED', 'message': f'Please wait {rem_cd}s before requesting another OTP.'}}), 429
+    ok_hr, rem_hr = check_throttle(hr_key, window_seconds=3600)
+    if not ok_hr:
+        return jsonify({'ok': False, 'error': {'code': 'RATE_LIMIT_EXCEEDED', 'message': 'Hourly OTP limit reached. Please try again later.'}}), 429
+
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute('SELECT id, username, email FROM users WHERE id = ?', (uid,))
@@ -421,16 +590,20 @@ def api_login_send_otp():
         conn.close()
         return jsonify({'ok': False, 'error': {'code': 'NO_EMAIL', 'message': 'No email configured for this account.'}}), 400
 
-    otp_code = f"{int.from_bytes(os.urandom(3), 'big') % 1000000:06d}"
+    otp_code = f"{secrets.randbelow(1000000):06d}"
     expires_at = datetime.utcnow() + timedelta(minutes=10)
-    cursor.execute('INSERT INTO otp_codes (user_id, code, expires_at) VALUES (?, ?, ?)', (user['id'], otp_code, expires_at.isoformat()))
+    cursor.execute('UPDATE otp_codes SET used = 1 WHERE user_id = ? AND used = 0', (user['id'],))
+    cursor.execute('INSERT INTO otp_codes (user_id, code, expires_at, attempts) VALUES (?, ?, ?, 0)', (user['id'], otp_code, expires_at.isoformat()))
     conn.commit()
     conn.close()
 
     ok, err_msg = send_otp_email(user['email'], user['username'], otp_code)
     if not ok:
         return jsonify({'ok': False, 'error': {'code': 'EMAIL_FAILED', 'message': f'Failed to send OTP: {err_msg}'}}), 500
-    return jsonify({'ok': True, 'data': {'message': f'OTP sent to {user["email"]}.'}})
+    record_failed_attempt(cd_key, max_attempts=1, lockout_seconds=60, window_seconds=60)
+    record_failed_attempt(hr_key, max_attempts=5, lockout_seconds=3600, window_seconds=3600)
+    masked = mask_email(user['email'])
+    return jsonify({'ok': True, 'data': {'masked_email': masked, 'message': f'Sent at {masked} — check inbox/spam.'}})
 
 
 @app.route('/api/auth/login/mfa', methods=['POST'])
@@ -438,9 +611,16 @@ def api_login_mfa():
     uid = session.get('pending_mfa_user_id')
     if not uid:
         return jsonify({'ok': False, 'error': {'code': 'NO_PENDING_MFA', 'message': 'No pending MFA login session.'}}), 400
+
+    client_ip = request.remote_addr or 'unknown'
+    mfa_key = f"mfa_verify:{client_ip}:{uid}"
+    allowed, retry_in = check_throttle(mfa_key, window_seconds=900)
+    if not allowed:
+        return jsonify({'ok': False, 'error': {'code': 'TOO_MANY_REQUESTS', 'message': f'Too many invalid verification attempts. Try again in {retry_in} seconds.'}}), 429
+
     data = request.get_json(silent=True) or {}
     code = (data.get('code') or '').strip()
-    method = (data.get('method') or 'totp').strip()
+    method = (data.get('method') or 'totp').strip().lower()
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -451,26 +631,51 @@ def api_login_mfa():
         return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'User not found.'}}), 404
 
     verified = False
-    if method == 'totp' and user['totp_secret'] and verify_totp(user['totp_secret'], code):
-        verified = True
-    elif method == 'email':
-        cursor.execute('SELECT id, expires_at FROM otp_codes WHERE user_id = ? AND code = ? AND used = 0 ORDER BY id DESC LIMIT 1', (uid, code))
-        otp_row = cursor.fetchone()
-        if otp_row and datetime.fromisoformat(otp_row['expires_at']) > datetime.utcnow():
+    if method == 'totp' and user['totp_secret']:
+        last_step = user['last_totp_step'] if 'last_totp_step' in user.keys() else 0
+        matched_step = verify_totp_step(user['totp_secret'], code, last_step=last_step)
+        if matched_step is not None:
             verified = True
-            cursor.execute('UPDATE otp_codes SET used = 1 WHERE id = ?', (otp_row['id'],))
+            cursor.execute('UPDATE users SET last_totp_step = ? WHERE id = ?', (matched_step, uid))
             conn.commit()
+    elif method == 'email':
+        cursor.execute('SELECT id, code, expires_at, attempts FROM otp_codes WHERE user_id = ? AND used = 0 ORDER BY id DESC LIMIT 1', (uid,))
+        otp_row = cursor.fetchone()
+        if otp_row:
+            is_not_expired = datetime.fromisoformat(otp_row['expires_at']) > datetime.utcnow()
+            if is_not_expired and hmac.compare_digest(str(otp_row['code']), code):
+                verified = True
+                cursor.execute('UPDATE otp_codes SET used = 1 WHERE id = ?', (otp_row['id'],))
+                conn.commit()
+            else:
+                new_attempts = (otp_row['attempts'] or 0) + 1
+                if new_attempts >= 5 or not is_not_expired:
+                    cursor.execute('UPDATE otp_codes SET attempts = ?, used = 1 WHERE id = ?', (new_attempts, otp_row['id']))
+                else:
+                    cursor.execute('UPDATE otp_codes SET attempts = ? WHERE id = ?', (new_attempts, otp_row['id']))
+                conn.commit()
 
     conn.close()
     if not verified:
+        record_failed_attempt(mfa_key, max_attempts=5, lockout_seconds=900, window_seconds=900)
         return jsonify({'ok': False, 'error': {'code': 'INVALID_MFA', 'message': 'Invalid or expired verification code.'}}), 401
 
-    session.pop('pending_mfa_user_id', None)
+    clear_throttle(mfa_key)
+    session.clear()
+    session.permanent = True
     session['user_id'] = user['id']
     session['username'] = user['username']
     session['role'] = user['role']
-    log_security_event('LOGIN_SUCCESS_MFA', 'Low', f'MFA login ({method}) for {user["username"]}', request.remote_addr or 'unknown')
-    return jsonify({'ok': True, 'data': {'user': {'id': user['id'], 'username': user['username'], 'role': user['role'], 'mfa_enabled': True}}})
+    session['session_version'] = user['session_version'] if 'session_version' in user.keys() else 1
+    csrf_tok = _ensure_csrf_token()
+    log_security_event('LOGIN_SUCCESS_MFA', 'Low', f'MFA login ({method}) for {user["username"]}', client_ip)
+    return jsonify({
+        'ok': True,
+        'data': {
+            'csrf_token': csrf_tok,
+            'user': {'id': user['id'], 'username': user['username'], 'role': user['role'], 'mfa_enabled': True}
+        }
+    })
 
 
 @app.route('/api/auth/mfa/toggle', methods=['POST'])
@@ -478,17 +683,28 @@ def api_login_mfa():
 def api_mfa_toggle():
     data = request.get_json(silent=True) or {}
     enable = bool(data.get('enabled'))
+    current_password = (data.get('current_password') or '').strip()
     user_id = session.get('user_id')
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute('SELECT totp_secret, email FROM users WHERE id = ?', (user_id,))
+    cursor.execute('SELECT password_hash, totp_secret, email, session_version FROM users WHERE id = ?', (user_id,))
     row = cursor.fetchone()
+    if not row:
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'User not found.'}}), 404
     if enable and not (row['totp_secret'] or row['email']):
         conn.close()
         return jsonify({'ok': False, 'error': {'code': 'NO_MFA_METHOD', 'message': 'Connect Google Authenticator or add an email first before enabling MFA.'}}), 400
-    cursor.execute('UPDATE users SET mfa_enabled = ? WHERE id = ?', (1 if enable else 0, user_id))
+    # Require password re-authentication before disabling MFA (ST-BB-008)
+    if not enable:
+        if not current_password or not check_password_hash(row['password_hash'], current_password):
+            conn.close()
+            return jsonify({'ok': False, 'error': {'code': 'REAUTH_REQUIRED', 'message': 'Current password is required to disable MFA.'}}), 403
+    new_ver = (row['session_version'] or 1) + 1
+    cursor.execute('UPDATE users SET mfa_enabled = ?, session_version = ? WHERE id = ?', (1 if enable else 0, new_ver, user_id))
     conn.commit()
     conn.close()
+    session['session_version'] = new_ver
     log_security_event('MFA_TOGGLED', 'Medium', f'User {session.get("username")} {"enabled" if enable else "disabled"} MFA', request.remote_addr or 'unknown')
     return jsonify({'ok': True, 'data': {'mfa_enabled': enable}})
 
@@ -508,15 +724,19 @@ def api_logout():
 def validate_password_policy(password):
     if not password or len(password) < 8:
         return False, "Password must be at least 8 characters long."
+    if len(password) > 128:
+        return False, "Password must not exceed 128 characters."
+    if not re.search(r'[A-Z]', password) or not re.search(r'[a-z]', password) or not re.search(r'\d', password) or not re.search(r'[^A-Za-z0-9]', password):
+        return False, "Password must include uppercase, lowercase, a number, and a special character."
     return True, ""
 
 @app.route('/api/auth/change-password', methods=['POST'])
 @login_required
 def api_change_password():
-    data = request.get_json(silent=True) or request.form
-    current_password = data.get('current_password', '').strip()
-    new_password = data.get('new_password', '').strip()
-    
+    data = request.get_json(silent=True) or {}
+    current_password = (data.get('current_password') or '').strip()
+    new_password = (data.get('new_password') or '').strip()
+
     if not current_password or not new_password:
         return jsonify({
             'ok': False,
@@ -525,7 +745,7 @@ def api_change_password():
                 'message': 'Current password and new password are required.'
             }
         }), 400
-        
+
     valid_policy, policy_msg = validate_password_policy(new_password)
     if not valid_policy:
         return jsonify({
@@ -535,7 +755,7 @@ def api_change_password():
                 'message': policy_msg
             }
         }), 400
-        
+
     user_id = session.get('user_id')
     username = session.get('username', 'unknown')
     client_ip = request.remote_addr or 'unknown'
@@ -543,7 +763,7 @@ def api_change_password():
     cursor = conn.cursor()
     cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,))
     user = cursor.fetchone()
-    
+
     if not user or not check_password_hash(user['password_hash'], current_password):
         conn.close()
         return jsonify({
@@ -553,17 +773,29 @@ def api_change_password():
                 'message': 'Current password is incorrect.'
             }
         }), 401
-        
+
+    # Enforce 5-password history policy consistently (ST-BB-008)
+    if check_password_hash(user['password_hash'], new_password):
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'PASSWORD_REUSED', 'message': 'New password must be different from your last 5 passwords.'}}), 400
+    cursor.execute('SELECT password_hash FROM password_history WHERE user_id = ? ORDER BY id DESC LIMIT 4', (user_id,))
+    for hist in cursor.fetchall():
+        if check_password_hash(hist['password_hash'], new_password):
+            conn.close()
+            return jsonify({'ok': False, 'error': {'code': 'PASSWORD_REUSED', 'message': 'New password must be different from your last 5 passwords.'}}), 400
+
     new_hash = generate_password_hash(new_password)
-    cursor.execute('UPDATE users SET password_hash = ? WHERE id = ?', (new_hash, user_id))
+    new_ver = (user['session_version'] if 'session_version' in user.keys() else 1) + 1
+    cursor.execute('INSERT INTO password_history (user_id, password_hash) VALUES (?, ?)', (user_id, user['password_hash']))
+    cursor.execute('UPDATE users SET password_hash = ?, session_version = ? WHERE id = ?', (new_hash, new_ver, user_id))
     conn.commit()
     conn.close()
-    
+
     log_security_event('PASSWORD_CHANGE', 'Medium', f'Password changed for user: {username}', client_ip)
-    
-    # Invalidate session after password change for security
+
+    # Invalidate ALL sessions after password change (ST-BB-005)
     session.clear()
-    
+
     return jsonify({
         'ok': True,
         'data': {
@@ -576,8 +808,9 @@ def api_change_password():
 def api_change_username():
     data = request.get_json(silent=True) or {}
     new_username = (data.get('username') or '').strip()
-    if not new_username or len(new_username) < 3:
-        return jsonify({'ok': False, 'error': {'code': 'INVALID_USERNAME', 'message': 'Username must be at least 3 characters.'}}), 400
+    ok_u, u_msg = validate_username_format(new_username)
+    if not ok_u:
+        return jsonify({'ok': False, 'error': {'code': 'INVALID_USERNAME', 'message': u_msg}}), 400
 
     user_id = session.get('user_id')
     old_username = session.get('username')
@@ -639,14 +872,17 @@ SOC_ROLE_PERMISSIONS = {
 @app.route('/api/auth/me', methods=['GET'])
 @login_required
 def api_me():
-    role = session.get('role', 'Viewer')
+    user = _get_live_authenticated_user()
+    role = user['role'] if user else session.get('role', 'Viewer')
     return jsonify({
         'ok': True,
         'data': {
+            'csrf_token': _ensure_csrf_token(),
             'user': {
                 'id': session.get('user_id'),
                 'username': session.get('username'),
                 'role': role,
+                'mfa_enabled': bool(user['mfa_enabled']) if user else False,
                 'permissions': SOC_ROLE_PERMISSIONS.get(role, SOC_ROLE_PERMISSIONS['Viewer'])
             }
         }
@@ -674,13 +910,24 @@ def get_totp_token(secret, interval=30, offset=0):
     token = (struct.unpack('>I', digest[o:o+4])[0] & 0x7FFFFFFF) % 1000000
     return f"{token:06d}"
 
-def verify_totp(secret, code):
+def verify_totp_step(secret, code, last_step=0, interval=30):
+    """Verify TOTP with +/-1 step clock tolerance and replay rejection (ST-BB-004)."""
     if not secret or not code:
-        return False
+        return None
     code = str(code).strip()
     if not code.isdigit() or len(code) != 6:
-        return False
-    return any(hmac.compare_digest(get_totp_token(secret, offset=off), code) for off in (-1, 0, 1))
+        return None
+    base_step = int(time.time() // interval)
+    for off in (-1, 0, 1):
+        step = base_step + off
+        if step <= (last_step or 0):
+            continue
+        if hmac.compare_digest(get_totp_token(secret, interval=interval, offset=off), code):
+            return step
+    return None
+
+def verify_totp(secret, code):
+    return verify_totp_step(secret, code, last_step=0) is not None
 
 def send_otp_email(to_email, username, otp_code):
     sender_email = os.environ.get('SMTP_EMAIL', '').strip()
@@ -694,18 +941,21 @@ def send_otp_email(to_email, username, otp_code):
     if not app_password:
         return False, 'SMTP_APP_PASSWORD is not configured in .env.'
 
+    safe_user = html.escape(str(username or ''))
+    safe_otp = html.escape(str(otp_code or ''))
+
     msg = MIMEMultipart('alternative')
-    msg['Subject'] = f'ShadowTrace SOC — Verification Code: {otp_code}'
+    msg['Subject'] = f'ShadowTrace SOC — Verification Code: {safe_otp}'
     msg['From'] = f'ShadowTrace SOC Security <{sender_email}>'
     msg['To'] = to_email
 
     html_body = f"""
     <div style="font-family:Inter,Arial,sans-serif;background:#0a0f1e;color:#e2e8f0;padding:24px;border-radius:12px;border:1px solid #1e293b;">
       <h2 style="color:#22d3ee;margin-top:0;">ShadowTrace Security Operations Center</h2>
-      <p>Hello <strong>{username}</strong>,</p>
+      <p>Hello <strong>{safe_user}</strong>,</p>
       <p>Your one-time verification code is:</p>
       <div style="font-size:28px;font-weight:700;letter-spacing:6px;color:#22d3ee;background:#0f172a;padding:12px 20px;border-radius:8px;display:inline-block;border:1px solid #334155;">
-        {otp_code}
+        {safe_otp}
       </div>
       <p style="font-size:12px;color:#94a3b8;margin-top:16px;">This code expires in 10 minutes. If you did not request this, please contact your SOC Administrator immediately.</p>
       <hr style="border:none;border-top:1px solid #1e293b;margin:20px 0;" />
@@ -729,7 +979,6 @@ def send_otp_email(to_email, username, otp_code):
             raise smtplib.SMTPAuthenticationError(code, resp)
 
     ctx = ssl.create_default_context()
-    last_err = None
 
     # Attempt 1: Direct SSL on port 465
     try:
@@ -739,9 +988,9 @@ def send_otp_email(to_email, username, otp_code):
             server.sendmail(sender_email, [to_email], msg.as_string())
         return True, 'OTP sent'
     except smtplib.SMTPAuthenticationError:
-        return False, 'Gmail rejected the SMTP email or App Password (535 BadCredentials). Ensure SMTP_EMAIL in .env is the exact Gmail account where the App Password was generated.'
-    except Exception as e:
-        last_err = f'Port 465: {e}'
+        return False, 'Email service authentication failed. Contact your administrator.'
+    except Exception:
+        pass
 
     # Attempt 2: Fallback to STARTTLS on port 587
     try:
@@ -753,20 +1002,35 @@ def send_otp_email(to_email, username, otp_code):
             server.sendmail(sender_email, [to_email], msg.as_string())
         return True, 'OTP sent'
     except smtplib.SMTPAuthenticationError:
-        return False, 'Gmail rejected the SMTP email or App Password (535 BadCredentials). Ensure SMTP_EMAIL in .env is the exact Gmail account where the App Password was generated.'
-    except Exception as e:
-        return False, f'SMTP connection failed ({last_err} | Port 587: {e})'
+        return False, 'Email service authentication failed. Contact your administrator.'
+    except Exception:
+        return False, 'Unable to reach email delivery server. Please try again later.'
 
 
 @app.route('/api/auth/mfa/setup', methods=['POST'])
 @login_required
 def api_mfa_setup():
+    data = request.get_json(silent=True) or {}
+    current_password = (data.get('current_password') or '').strip()
     user_id = session.get('user_id')
     username = session.get('username')
-    secret = generate_totp_secret()
+
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute('UPDATE users SET totp_secret = ? WHERE id = ?', (secret, user_id))
+    cursor.execute('SELECT password_hash, totp_secret FROM users WHERE id = ?', (user_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'User not found.'}}), 404
+    # Require password re-auth when rotating an already enrolled TOTP secret (ST-BB-008)
+    if row['totp_secret']:
+        if not current_password or not check_password_hash(row['password_hash'], current_password):
+            conn.close()
+            return jsonify({'ok': False, 'error': {'code': 'REAUTH_REQUIRED', 'message': 'Current password is required to reconfigure Google Authenticator.'}}), 403
+
+    secret = generate_totp_secret()
+    # Stage in pending_totp_secret until verified; do not overwrite active totp_secret prematurely (ST-BB-008)
+    cursor.execute('UPDATE users SET pending_totp_secret = ? WHERE id = ?', (secret, user_id))
     conn.commit()
     conn.close()
     otpauth_uri = f"otpauth://totp/ShadowTrace:{username}?secret={secret}&issuer=ShadowTrace"
@@ -779,22 +1043,45 @@ def api_mfa_verify():
     data = request.get_json(silent=True) or {}
     code = (data.get('code') or '').strip()
     user_id = session.get('user_id')
+    client_ip = request.remote_addr or 'unknown'
+    mfa_setup_key = f"mfa_setup_verify:{client_ip}:{user_id}"
+    allowed, retry_in = check_throttle(mfa_setup_key, window_seconds=900)
+    if not allowed:
+        return jsonify({'ok': False, 'error': {'code': 'TOO_MANY_REQUESTS', 'message': f'Too many invalid attempts. Try again in {retry_in} seconds.'}}), 429
+
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute('SELECT totp_secret FROM users WHERE id = ?', (user_id,))
+    cursor.execute('SELECT totp_secret, pending_totp_secret, session_version FROM users WHERE id = ?', (user_id,))
     row = cursor.fetchone()
-    if not row or not verify_totp(row['totp_secret'], code):
+    candidate_secret = (row['pending_totp_secret'] or row['totp_secret']) if row else ''
+    matched_step = verify_totp_step(candidate_secret, code, last_step=0) if candidate_secret else None
+    if not row or matched_step is None:
         conn.close()
+        record_failed_attempt(mfa_setup_key, max_attempts=5, lockout_seconds=900, window_seconds=900)
         return jsonify({'ok': False, 'error': {'code': 'INVALID_MFA', 'message': 'Invalid 6-digit Google Authenticator code.'}}), 400
-    cursor.execute('UPDATE users SET mfa_enabled = 1 WHERE id = ?', (user_id,))
+
+    new_ver = (row['session_version'] or 1) + 1
+    cursor.execute(
+        'UPDATE users SET totp_secret = ?, pending_totp_secret = "", mfa_enabled = 1, last_totp_step = ?, session_version = ? WHERE id = ?',
+        (candidate_secret, matched_step, new_ver, user_id)
+    )
     conn.commit()
     conn.close()
-    log_security_event('MFA_ENABLED', 'Low', f'User {session.get("username")} enabled Google Authenticator MFA', request.remote_addr or 'unknown')
+    clear_throttle(mfa_setup_key)
+    session['session_version'] = new_ver
+    log_security_event('MFA_ENABLED', 'Low', f'User {session.get("username")} enabled Google Authenticator MFA', client_ip)
     return jsonify({'ok': True, 'data': {'mfa_enabled': True}})
 
 
 @app.route('/api/auth/forgot-password/lookup', methods=['POST'])
 def api_forgot_password_lookup():
+    client_ip = request.remote_addr or 'unknown'
+    lookup_key = f"fp_lookup:{client_ip}"
+    allowed, retry_in = check_throttle(lookup_key, window_seconds=300)
+    if not allowed:
+        return jsonify({'ok': False, 'error': {'code': 'TOO_MANY_REQUESTS', 'message': f'Too many lookup attempts. Try again in {retry_in} seconds.'}}), 429
+    record_failed_attempt(lookup_key, max_attempts=15, lockout_seconds=300, window_seconds=300)
+
     data = request.get_json(silent=True) or {}
     username = (data.get('username') or '').strip()
     if not username:
@@ -809,13 +1096,10 @@ def api_forgot_password_lookup():
     conn.close()
 
     if not user:
-        return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': f'Username "{username}" was not found.'}}), 404
+        return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'Account not found or no recovery method available.'}}), 404
 
     email = user['email'] or ''
-    masked_email = ''
-    if '@' in email:
-        local, dom = email.split('@', 1)
-        masked_email = (local[:2] + '***@' + dom) if len(local) > 2 else ('***@' + dom)
+    masked_email = mask_email(email)
 
     return jsonify({
         'ok': True,
@@ -854,38 +1138,66 @@ def api_forgot_password_verify_code():
     if session.get('user_id') and username != session.get('username'):
         return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'While logged in, you can only reset your own password.'}}), 403
 
+    client_ip = request.remote_addr or 'unknown'
+    verify_key = f"fp_verify:{client_ip}:{username.lower()}"
+    verify_user_key = f"fp_verify_user:{username.lower()}"
+    for vk in (verify_key, verify_user_key):
+        allowed, retry_in = check_throttle(vk, window_seconds=900)
+        if not allowed:
+            return jsonify({'ok': False, 'error': {'code': 'TOO_MANY_REQUESTS', 'message': f'Too many failed code attempts. Try again in {retry_in} seconds.'}}), 429
+
     conn = get_db_connection()
     cursor = conn.cursor()
     _ensure_reset_tokens_table(cursor)
-    cursor.execute('SELECT id, totp_secret FROM users WHERE username = ?', (username,))
+    cursor.execute('SELECT id, totp_secret, last_totp_step FROM users WHERE username = ?', (username,))
     user = cursor.fetchone()
     if not user:
         conn.close()
-        return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'User not found.'}}), 404
+        record_failed_attempt(verify_key, max_attempts=5, lockout_seconds=900, window_seconds=900)
+        return jsonify({'ok': False, 'error': {'code': 'INVALID_CODE', 'message': 'Wrong or expired 6-digit verification code.'}}), 400
 
     verified = False
-    if method == 'totp' and user['totp_secret'] and verify_totp(user['totp_secret'], code):
-        verified = True
-    elif method == 'email':
-        cursor.execute('SELECT id, expires_at FROM otp_codes WHERE user_id = ? AND code = ? AND used = 0 ORDER BY id DESC LIMIT 1', (user['id'], code))
-        otp_row = cursor.fetchone()
-        if otp_row and datetime.fromisoformat(otp_row['expires_at']) > datetime.utcnow():
+    if method == 'totp' and user['totp_secret']:
+        last_step = user['last_totp_step'] if 'last_totp_step' in user.keys() else 0
+        matched_step = verify_totp_step(user['totp_secret'], code, last_step=last_step)
+        if matched_step is not None:
             verified = True
-            cursor.execute('UPDATE otp_codes SET used = 1 WHERE id = ?', (otp_row['id'],))
+            cursor.execute('UPDATE users SET last_totp_step = ? WHERE id = ?', (matched_step, user['id']))
+    elif method == 'email':
+        cursor.execute('SELECT id, code, expires_at, attempts FROM otp_codes WHERE user_id = ? AND used = 0 ORDER BY id DESC LIMIT 1', (user['id'],))
+        otp_row = cursor.fetchone()
+        if otp_row:
+            not_expired = datetime.fromisoformat(otp_row['expires_at']) > datetime.utcnow()
+            if not_expired and hmac.compare_digest(str(otp_row['code']), code):
+                verified = True
+                cursor.execute('UPDATE otp_codes SET used = 1 WHERE id = ?', (otp_row['id'],))
+            else:
+                new_attempts = (otp_row['attempts'] or 0) + 1
+                if new_attempts >= 5 or not not_expired:
+                    cursor.execute('UPDATE otp_codes SET attempts = ?, used = 1 WHERE id = ?', (new_attempts, otp_row['id']))
+                else:
+                    cursor.execute('UPDATE otp_codes SET attempts = ? WHERE id = ?', (new_attempts, otp_row['id']))
+                conn.commit()
 
     if not verified:
         conn.close()
+        record_failed_attempt(verify_key, max_attempts=5, lockout_seconds=900, window_seconds=900)
+        record_failed_attempt(verify_user_key, max_attempts=10, lockout_seconds=900, window_seconds=900)
         return jsonify({'ok': False, 'error': {'code': 'INVALID_CODE', 'message': 'Wrong or expired 6-digit verification code.'}}), 400
 
     # Issue a verified reset token valid for 15 minutes so TOTP/OTP does not expire while typing the new password
     reset_token = secrets.token_urlsafe(32)
     expires_at = datetime.utcnow() + timedelta(minutes=15)
+    cursor.execute('UPDATE password_reset_tokens SET used = 1 WHERE user_id = ? AND used = 0', (user['id'],))
     cursor.execute(
         'INSERT INTO password_reset_tokens (user_id, token, method, expires_at, used) VALUES (?, ?, ?, ?, 0)',
         (user['id'], reset_token, method, expires_at.isoformat())
     )
     conn.commit()
     conn.close()
+
+    clear_throttle(verify_key)
+    clear_throttle(verify_user_key)
 
     session['pw_reset_token'] = reset_token
     session['pw_reset_user'] = username
@@ -910,6 +1222,7 @@ def api_forgot_password_request():
     if session.get('user_id') and username != session.get('username'):
         return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'While logged in, you can only reset your own password.'}}), 403
 
+    client_ip = request.remote_addr or 'unknown'
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute('SELECT id, username, email, totp_secret, mfa_enabled FROM users WHERE username = ?', (username,))
@@ -932,10 +1245,21 @@ def api_forgot_password_request():
             conn.close()
             return jsonify({'ok': False, 'error': {'code': 'NO_EMAIL', 'message': 'No email address is configured for this account.'}}), 400
 
-        otp_code = f"{int.from_bytes(os.urandom(3), 'big') % 1000000:06d}"
+        cd_key = f"otp_cd:fp:{user['id']}"
+        hr_key = f"otp_hr:fp:{user['id']}:{client_ip}"
+        ok_cd, rem_cd = check_throttle(cd_key, window_seconds=60)
+        if not ok_cd:
+            conn.close()
+            return jsonify({'ok': False, 'error': {'code': 'RATE_LIMIT_EXCEEDED', 'message': f'Please wait {rem_cd}s before requesting another OTP.'}}), 429
+        ok_hr, _ = check_throttle(hr_key, window_seconds=3600)
+        if not ok_hr:
+            conn.close()
+            return jsonify({'ok': False, 'error': {'code': 'RATE_LIMIT_EXCEEDED', 'message': 'Hourly OTP limit reached. Please try again later.'}}), 429
+
+        otp_code = f"{secrets.randbelow(1000000):06d}"
         expires_at = datetime.utcnow() + timedelta(minutes=10)
         cursor.execute('UPDATE otp_codes SET used = 1 WHERE user_id = ? AND used = 0', (user['id'],))
-        cursor.execute('INSERT INTO otp_codes (user_id, code, expires_at) VALUES (?, ?, ?)', (user['id'], otp_code, expires_at.isoformat()))
+        cursor.execute('INSERT INTO otp_codes (user_id, code, expires_at, attempts) VALUES (?, ?, ?, 0)', (user['id'], otp_code, expires_at.isoformat()))
         conn.commit()
         conn.close()
 
@@ -943,13 +1267,11 @@ def api_forgot_password_request():
         if not ok:
             return jsonify({'ok': False, 'error': {'code': 'EMAIL_FAILED', 'message': f'Could not send OTP email: {err_msg}'}}), 500
 
-        email = user['email']
-        masked_email = email
-        if '@' in email:
-            local, dom = email.split('@', 1)
-            masked_email = (local[:2] + '***@' + dom) if len(local) > 2 else ('***@' + dom)
+        record_failed_attempt(cd_key, max_attempts=1, lockout_seconds=60, window_seconds=60)
+        record_failed_attempt(hr_key, max_attempts=5, lockout_seconds=3600, window_seconds=3600)
+        masked_email = mask_email(user['email'])
 
-        return jsonify({'ok': True, 'data': {'method': 'email', 'message': f'A 6-digit OTP has been sent to {masked_email}.'}})
+        return jsonify({'ok': True, 'data': {'method': 'email', 'masked_email': masked_email, 'message': f'Sent at {masked_email} — check inbox/spam.'}})
 
     conn.close()
     if has_totp:
@@ -962,7 +1284,6 @@ def api_forgot_password_request():
 def api_forgot_password_reset():
     data = request.get_json(silent=True) or {}
     username = (data.get('username') or '').strip()
-    code = (data.get('code') or '').strip()
     reset_token = (data.get('reset_token') or '').strip()
     if not reset_token and session.get('pw_reset_user') == username:
         reset_token = (session.get('pw_reset_token') or '').strip()
@@ -975,44 +1296,24 @@ def api_forgot_password_reset():
     if not valid:
         return jsonify({'ok': False, 'error': {'code': 'WEAK_PASSWORD', 'message': msg}}), 400
 
+    if not reset_token:
+        return jsonify({'ok': False, 'error': {'code': 'INVALID_CODE', 'message': 'Verification session expired or invalid. Please verify again.'}}), 400
+
     conn = get_db_connection()
     cursor = conn.cursor()
     _ensure_reset_tokens_table(cursor)
-    cursor.execute('SELECT id, password_hash, totp_secret, mfa_enabled FROM users WHERE username = ?', (username,))
+    cursor.execute('SELECT id, password_hash, session_version FROM users WHERE username = ?', (username,))
     user = cursor.fetchone()
     if not user:
         conn.close()
         return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'User not found.'}}), 404
 
-    verified = False
-    token_row_id = None
-    otp_row_id = None
-    used_method = 'mfa'
-
-    if reset_token:
-        cursor.execute(
-            'SELECT id, method, expires_at FROM password_reset_tokens WHERE user_id = ? AND token = ? AND used = 0 ORDER BY id DESC LIMIT 1',
-            (user['id'], reset_token)
-        )
-        tok_row = cursor.fetchone()
-        if tok_row and datetime.fromisoformat(tok_row['expires_at']) > datetime.utcnow():
-            verified = True
-            token_row_id = tok_row['id']
-            used_method = tok_row['method']
-
-    if not verified and code:
-        if user['totp_secret'] and verify_totp(user['totp_secret'], code):
-            verified = True
-            used_method = 'totp'
-        else:
-            cursor.execute('SELECT id, expires_at FROM otp_codes WHERE user_id = ? AND code = ? AND used = 0 ORDER BY id DESC LIMIT 1', (user['id'], code))
-            otp_row = cursor.fetchone()
-            if otp_row and datetime.fromisoformat(otp_row['expires_at']) > datetime.utcnow():
-                verified = True
-                otp_row_id = otp_row['id']
-                used_method = 'email'
-
-    if not verified:
+    cursor.execute(
+        'SELECT id, method, expires_at FROM password_reset_tokens WHERE user_id = ? AND token = ? AND used = 0 ORDER BY id DESC LIMIT 1',
+        (user['id'], reset_token)
+    )
+    tok_row = cursor.fetchone()
+    if not tok_row or datetime.fromisoformat(tok_row['expires_at']) <= datetime.utcnow():
         conn.close()
         return jsonify({'ok': False, 'error': {'code': 'INVALID_CODE', 'message': 'Verification session expired or invalid. Please verify again.'}}), 400
 
@@ -1027,25 +1328,21 @@ def api_forgot_password_reset():
             conn.close()
             return jsonify({'ok': False, 'error': {'code': 'PASSWORD_REUSED', 'message': 'This password was already used and is in your last 5 passwords. Please choose a different password.'}}), 400
 
-    # Record old password in history and update password
+    # Record old password in history, update password, and bump session_version to revoke active sessions (ST-BB-005)
+    new_ver = (user['session_version'] if 'session_version' in user.keys() else 1) + 1
     cursor.execute('INSERT INTO password_history (user_id, password_hash) VALUES (?, ?)', (user['id'], user['password_hash']))
-    cursor.execute('UPDATE users SET password_hash = ? WHERE id = ?', (generate_password_hash(new_password), user['id']))
-    if token_row_id is not None:
-        cursor.execute('UPDATE password_reset_tokens SET used = 1 WHERE id = ?', (token_row_id,))
-    if otp_row_id is not None:
-        cursor.execute('UPDATE otp_codes SET used = 1 WHERE id = ?', (otp_row_id,))
+    cursor.execute('UPDATE users SET password_hash = ?, session_version = ? WHERE id = ?', (generate_password_hash(new_password), new_ver, user['id']))
+    cursor.execute('UPDATE password_reset_tokens SET used = 1 WHERE id = ?', (tok_row['id'],))
     conn.commit()
     conn.close()
 
-    session.pop('pw_reset_token', None)
-    session.pop('pw_reset_user', None)
-
-    log_security_event('PASSWORD_RESET_MFA', 'Medium', f'Password reset via {used_method.upper()} for {username}', request.remote_addr or 'unknown')
+    session.clear()
+    log_security_event('PASSWORD_RESET_MFA', 'Medium', f'Password reset via {tok_row["method"].upper()} for {username}', request.remote_addr or 'unknown')
     return jsonify({'ok': True, 'data': {'message': 'Password reset successfully. You can now log in.'}})
 
 
 @app.route('/api/users', methods=['GET'])
-@role_required(['Admin', 'Administrator'])
+@role_required(ADMIN_ROLES)
 def api_list_users():
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -1056,7 +1353,7 @@ def api_list_users():
 
 
 @app.route('/api/users', methods=['POST'])
-@role_required(['Admin', 'Administrator'])
+@role_required(ADMIN_ROLES)
 def api_create_user():
     data = request.get_json(silent=True) or {}
     username = (data.get('username') or '').strip()
@@ -1064,8 +1361,9 @@ def api_create_user():
     role = (data.get('role') or 'Analyst').strip()
     email = (data.get('email') or '').strip()
 
-    if not username or len(username) < 3:
-        return jsonify({'ok': False, 'error': {'code': 'INVALID_USERNAME', 'message': 'Username must be at least 3 characters.'}}), 400
+    ok_u, u_msg = validate_username_format(username)
+    if not ok_u:
+        return jsonify({'ok': False, 'error': {'code': 'INVALID_USERNAME', 'message': u_msg}}), 400
     if role not in SOC_ROLE_PERMISSIONS:
         return jsonify({'ok': False, 'error': {'code': 'INVALID_ROLE', 'message': 'Role must be Admin, Analyst, or Viewer.'}}), 400
 
@@ -1092,12 +1390,12 @@ def api_create_user():
 
 
 @app.route('/api/users/<int:user_id>', methods=['PATCH'])
-@role_required(['Admin', 'Administrator'])
+@role_required(ADMIN_ROLES)
 def api_update_user_role(user_id):
     data = request.get_json(silent=True) or {}
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute('SELECT id, username, role, email FROM users WHERE id = ?', (user_id,))
+    cursor.execute('SELECT id, username, role, email, session_version FROM users WHERE id = ?', (user_id,))
     target = cursor.fetchone()
     if not target:
         conn.close()
@@ -1107,13 +1405,14 @@ def api_update_user_role(user_id):
     new_email = (data.get('email') if 'email' in data else (target['email'] or '')).strip()
     new_role = (data.get('role') if 'role' in data else target['role']).strip()
 
-    if not new_username or len(new_username) < 3:
+    ok_u, u_msg = validate_username_format(new_username)
+    if not ok_u:
         conn.close()
-        return jsonify({'ok': False, 'error': {'code': 'INVALID_USERNAME', 'message': 'Username must be at least 3 characters.'}}), 400
+        return jsonify({'ok': False, 'error': {'code': 'INVALID_USERNAME', 'message': u_msg}}), 400
     if new_role not in SOC_ROLE_PERMISSIONS:
         conn.close()
         return jsonify({'ok': False, 'error': {'code': 'INVALID_ROLE', 'message': 'Role must be Admin, Analyst, or Viewer.'}}), 400
-    if user_id == session.get('user_id') and new_role not in ('Admin', 'Administrator'):
+    if user_id == session.get('user_id') and new_role not in ADMIN_ROLES:
         conn.close()
         return jsonify({'ok': False, 'error': {'code': 'SELF_DEMOTE_BLOCKED', 'message': 'You cannot demote your own active Admin account.'}}), 400
 
@@ -1122,15 +1421,18 @@ def api_update_user_role(user_id):
         conn.close()
         return jsonify({'ok': False, 'error': {'code': 'DUPLICATE_USER', 'message': f'Username "{new_username}" is already taken.'}}), 409
 
-    cursor.execute('UPDATE users SET username = ?, email = ?, role = ? WHERE id = ?', (new_username, new_email, new_role, user_id))
+    # Bump session_version if role changed so demoted users lose elevated sessions immediately (ST-BB-005)
+    new_ver = (target['session_version'] or 1) + (1 if new_role != target['role'] else 0)
+    cursor.execute('UPDATE users SET username = ?, email = ?, role = ?, session_version = ? WHERE id = ?', (new_username, new_email, new_role, new_ver, user_id))
     conn.commit()
     conn.close()
 
     if user_id == session.get('user_id'):
         session['username'] = new_username
+        session['session_version'] = new_ver
 
     client_ip = request.remote_addr or 'unknown'
-    log_security_event('USER_UPDATED', 'Medium', f'Admin {session.get("username")} updated user {new_username} (Role: {new_role}, Email: {new_email})', client_ip)
+    log_security_event('USER_UPDATED', 'Medium', f'Admin {session.get("username")} updated user {new_username} (Role: {new_role})', client_ip)
     return jsonify({'ok': True, 'data': {'id': user_id, 'username': new_username, 'email': new_email, 'role': new_role}})
 
 
@@ -1232,9 +1534,9 @@ def get_stats():
 def get_logs():
     search = request.args.get('search', '').strip()
     severity = request.args.get('severity', '').strip()
-    page = int(request.args.get('page', 1))
-    per_page = int(request.args.get('per_page', 50))
-    run_id_param = request.args.get('run_id')
+    page = max(1, request.args.get('page', 1, type=int) or 1)
+    per_page = max(1, min(200, request.args.get('per_page', 50, type=int) or 50))
+    run_id_param = request.args.get('run_id', type=int)
     
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -1326,6 +1628,7 @@ def get_detections():
 # ==========================================
 
 @app.route('/api/investigations/<int:investigation_id>/analyze', methods=['POST'])
+@role_required(ANALYST_ROLES)
 def run_investigation_analysis(investigation_id):
     client_ip = request.remote_addr or 'unknown'
     if not check_rate_limit(f"{client_ip}:analyze", limit_seconds=0.05):
@@ -1491,8 +1794,9 @@ def get_finding_details(finding_id):
     return jsonify({'ok': True, 'data': finding})
 
 @app.route('/api/findings/<int:finding_id>/status', methods=['PATCH'])
+@role_required(ANALYST_ROLES)
 def update_finding_status(finding_id):
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     new_status = data.get('status', '').strip()
     
     valid_statuses = ['New', 'Under Review', 'Resolved', 'False Positive']
@@ -1514,9 +1818,12 @@ def update_finding_status(finding_id):
     return jsonify({'ok': True, 'data': {'id': finding_id, 'status': new_status}})
 
 @app.route('/api/findings/<int:finding_id>/notes', methods=['POST'])
+@role_required(ANALYST_ROLES)
 def add_finding_note(finding_id):
-    data = request.get_json() or {}
-    note_text = data.get('note_text', '').strip()
+    data = request.get_json(silent=True) or {}
+    note_text = (data.get('note_text') or '').strip()
+    if len(note_text) > 2000:
+        return jsonify({'ok': False, 'error': 'Note text cannot exceed 2000 characters.'}), 400
     
     if not note_text:
         return jsonify({'ok': False, 'error': 'Note text cannot be empty.'}), 400
@@ -1544,9 +1851,10 @@ def add_finding_note(finding_id):
 # ==========================================
 
 @app.route('/api/upload', methods=['POST'])
+@role_required(ANALYST_ROLES)
 def upload_file():
     client_ip = request.remote_addr or 'unknown'
-    if not check_rate_limit(f"{client_ip}:upload", limit_seconds=0.05):
+    if not check_rate_limit(f"{client_ip}:upload", limit_seconds=1.0):
         return jsonify({'ok': False, 'error': {'code': 'RATE_LIMIT_EXCEEDED', 'message': 'Too many rapid upload requests.'}}), 429
 
     if 'file' not in request.files:
@@ -1565,10 +1873,8 @@ def upload_file():
         stored_name = safe_filename(file.filename)
         target_path = os.path.join(cfg.UPLOAD_FOLDER, stored_name)
 
-        # Path traversal verification
-        abs_target = os.path.abspath(target_path)
-        abs_root = os.path.abspath(cfg.UPLOAD_FOLDER)
-        if not abs_target.startswith(abs_root):
+        # Path traversal verification via os.path.commonpath (ST-BB-018)
+        if not is_within_directory(cfg.UPLOAD_FOLDER, target_path):
             return jsonify({'error': 'Invalid file destination path detected.'}), 400
 
         # Stream-save evidence file to disk (supports large datasets without OOM)
@@ -1686,7 +1992,8 @@ def upload_file():
                 os.remove(stored_path)
             except Exception:
                 pass
-        return jsonify({'error': str(e)}), 400
+        app.logger.exception('CSV upload failed: %s', e)
+        return jsonify({'error': 'Unable to process the uploaded CSV file.'}), 400
 
 @app.route('/api/simulate/scenarios', methods=['GET'])
 def api_simulate_scenarios():
@@ -1694,9 +2001,10 @@ def api_simulate_scenarios():
 
 
 @app.route('/api/simulate', methods=['POST'])
+@role_required(ANALYST_ROLES)
 def api_simulate():
     client_ip = request.remote_addr or 'unknown'
-    if not check_rate_limit(f"{client_ip}:simulate", limit_seconds=0.05):
+    if not check_rate_limit(f"{client_ip}:simulate", limit_seconds=1.0):
         return jsonify({'ok': False, 'error': {'code': 'RATE_LIMIT_EXCEEDED', 'message': 'Too many rapid requests.'}}), 429
 
     data = request.get_json(silent=True) or {}
@@ -1795,10 +2103,12 @@ def api_simulate():
             }
         })
     except Exception as e:
-        return jsonify({'error': str(e)}), 400
+        app.logger.exception('Simulation failed: %s', e)
+        return jsonify({'error': 'Simulation could not be completed.'}), 400
 
 
 @app.route('/api/load-sample', methods=['POST'])
+@role_required(ANALYST_ROLES)
 def load_sample():
     return api_simulate()
 
@@ -1829,6 +2139,8 @@ def get_investigations():
     
     investigations = []
     for row in rows:
+        if not _can_access_investigation(row):
+            continue
         inv = dict(row)
         # Get evidence count
         cursor.execute('SELECT COUNT(*) FROM evidence_files WHERE investigation_id = ?', (inv['id'],))
@@ -1853,12 +2165,12 @@ def get_investigations():
     })
 
 @app.route('/api/investigations', methods=['POST'])
-@role_required(['Administrator', 'Analyst'])
+@role_required(ANALYST_ROLES)
 def create_investigation():
-    data = request.get_json(silent=True) or request.form
-    title = data.get('title', '').strip()
-    description = data.get('description', '').strip()
-    status = data.get('status', 'Open').strip()
+    data = request.get_json(silent=True) or {}
+    title = (data.get('title') or '').strip()
+    description = (data.get('description') or '').strip()
+    status = (data.get('status') or 'Open').strip()
     user_id = session.get('user_id')
     
     if not title:
@@ -1900,13 +2212,22 @@ def create_investigation():
         }), 201
     except Exception as e:
         conn.close()
+        app.logger.exception('Create investigation failed: %s', e)
         return jsonify({
             'ok': False,
             'error': {
                 'code': 'DATABASE_ERROR',
-                'message': str(e)
+                'message': 'Could not create investigation.'
             }
         }), 500
+
+def _can_access_investigation(inv_row) -> bool:
+    """Enforce object-level authorization on investigations (ST-BB-010)."""
+    role = session.get('role')
+    if role in ADMIN_ROLES:
+        return True
+    owner_id = inv_row['user_id'] if 'user_id' in inv_row.keys() else None
+    return owner_id is None or owner_id == session.get('user_id')
 
 @app.route('/api/investigations/<int:id>', methods=['GET'])
 @login_required
@@ -1925,6 +2246,9 @@ def get_investigation_details(id):
                 'message': 'Investigation not found.'
             }
         }), 404
+    if not _can_access_investigation(row):
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'You do not have access to this investigation.'}}), 403
         
     inv = dict(row)
     
@@ -1955,12 +2279,12 @@ def get_investigation_details(id):
     })
 
 @app.route('/api/investigations/<int:id>', methods=['PUT', 'PATCH'])
-@role_required(['Administrator', 'Analyst'])
+@role_required(ANALYST_ROLES)
 def update_investigation(id):
-    data = request.get_json(silent=True) or request.form
-    title = data.get('title', '').strip()
-    description = data.get('description', '').strip()
-    status = data.get('status', '').strip()
+    data = request.get_json(silent=True) or {}
+    title = (data.get('title') or '').strip()
+    description = (data.get('description') or '').strip()
+    status = (data.get('status') or '').strip()
     
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -1976,6 +2300,9 @@ def update_investigation(id):
                 'message': 'Investigation not found.'
             }
         }), 404
+    if not _can_access_investigation(row):
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'You do not have permission to modify this investigation.'}}), 403
         
     current = dict(row)
     new_title = title if title else current['title']
@@ -2011,7 +2338,7 @@ def update_investigation(id):
     })
 
 @app.route('/api/investigations/<int:id>/evidence', methods=['POST'])
-@role_required(['Administrator', 'Analyst'])
+@role_required(ANALYST_ROLES)
 def upload_investigation_evidence(id):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -2026,6 +2353,9 @@ def upload_investigation_evidence(id):
                 'message': 'Investigation not found.'
             }
         }), 404
+    if not _can_access_investigation(inv):
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'You do not have permission to upload evidence to this investigation.'}}), 403
         
     if 'file' not in request.files:
         conn.close()
@@ -2092,6 +2422,9 @@ def upload_investigation_evidence(id):
         original_filename = secure_filename(file.filename) or 'evidence.csv'
         stored_filename = f"{uuid.uuid4().hex}_{original_filename}"
         stored_path = os.path.join(EVIDENCE_DIR, stored_filename)
+        if not is_within_directory(EVIDENCE_DIR, stored_path):
+            conn.close()
+            return jsonify({'ok': False, 'error': {'code': 'INVALID_PATH', 'message': 'Invalid evidence destination path.'}}), 400
         
         file.save(stored_path)
         
@@ -2116,11 +2449,12 @@ def upload_investigation_evidence(id):
         
     except Exception as e:
         conn.close()
+        app.logger.exception('Evidence upload failed: %s', e)
         return jsonify({
             'ok': False,
             'error': {
                 'code': 'INTERNAL_ERROR',
-                'message': str(e)
+                'message': 'Could not store uploaded evidence file.'
             }
         }), 500
 
@@ -2145,9 +2479,9 @@ def get_investigation_evidence(id):
     evidence_list = []
     for row in rows:
         ev = dict(row)
-        # Verify integrity on listing or provide verification status
-        stored_path = os.path.join(EVIDENCE_DIR, ev['stored_filename'])
-        if os.path.exists(stored_path):
+        # Verify integrity on listing with path containment check (ST-BB-018)
+        stored_path = os.path.join(EVIDENCE_DIR, os.path.basename(ev['stored_filename'] or ''))
+        if ev['stored_filename'] and is_within_directory(EVIDENCE_DIR, stored_path) and os.path.exists(stored_path):
             current_hash = calculate_sha256_file(stored_path)
             ev['integrity_status'] = 'Integrity Verified' if current_hash == ev['sha256_hash'] else 'Integrity Mismatch'
         else:
@@ -2180,9 +2514,9 @@ def get_evidence_details(id):
         }), 404
         
     ev = dict(row)
-    stored_path = os.path.join(EVIDENCE_DIR, ev['stored_filename'])
-    
-    if os.path.exists(stored_path):
+    stored_path = os.path.join(EVIDENCE_DIR, os.path.basename(ev['stored_filename'] or ''))
+
+    if ev['stored_filename'] and is_within_directory(EVIDENCE_DIR, stored_path) and os.path.exists(stored_path):
         recalculated_hash = calculate_sha256_file(stored_path)
         if recalculated_hash == ev['sha256_hash']:
             ev['integrity_status'] = 'Integrity Verified'
@@ -2639,6 +2973,17 @@ def verify_evidence_integrity(run_id):
             'message': 'No physical file stored for this run.'
         })
 
+    # Verify stored file_path stays within allowed evidence/upload directories (ST-BB-018)
+    if not (is_within_directory(cfg.UPLOAD_FOLDER, file_path) or is_within_directory(EVIDENCE_DIR, file_path)):
+        conn.close()
+        return jsonify({
+            'ok': False,
+            'investigation_id': run_id,
+            'status': 'INVALID_PATH',
+            'verified': False,
+            'message': 'Stored evidence path failed containment validation.'
+        }), 400
+
     if not os.path.exists(file_path):
         conn.close()
         return jsonify({
@@ -2649,8 +2994,8 @@ def verify_evidence_integrity(run_id):
             'message': 'Recorded evidence file could not be found on storage disk.'
         }), 404
 
-    with open(file_path, 'rb') as f:
-        current_hash = hashlib.sha256(f.read()).hexdigest()
+    # Use chunked streaming hash to avoid loading large files into RAM (ST-BB-009)
+    current_hash = calculate_sha256_file(file_path)
 
     is_matched = (current_hash.lower() == recorded_hash.lower())
     status_str = 'VERIFIED_MATCH' if is_matched else 'HASH_MISMATCH'
@@ -2674,9 +3019,13 @@ def verify_evidence_integrity(run_id):
     })
 
 
-# Safe SQLite Database Backup (SECURITY-4 Section 8)
+# Safe SQLite Database Backup (Admin Only + Cooldown — ST-BB-001, ST-BB-009)
 @app.route('/api/admin/backup', methods=['POST'])
+@role_required(ADMIN_ROLES)
 def trigger_backup():
+    client_ip = request.remote_addr or 'unknown'
+    if not check_rate_limit(f"{client_ip}:admin_backup", limit_seconds=30.0):
+        return jsonify({'ok': False, 'error': {'code': 'RATE_LIMIT_EXCEEDED', 'message': 'Backup cooldown active. Please wait 30 seconds.'}}), 429
     try:
         from database import backup_db
         dest = backup_db()
@@ -2697,12 +3046,14 @@ def trigger_backup():
             'backup_file': filename
         })
     except Exception as e:
-        return jsonify({'ok': False, 'error': str(e)}), 500
+        app.logger.exception('Database backup failed: %s', e)
+        return jsonify({'ok': False, 'error': 'Database backup failed.'}), 500
 
 
 # ================= MEMBER 2 SPECIFIC API ENDPOINTS =================
 
 @app.route('/api/evidence/<int:evidence_id>/process', methods=['POST'])
+@role_required(ANALYST_ROLES)
 def process_evidence_endpoint(evidence_id):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -2714,23 +3065,20 @@ def process_evidence_endpoint(evidence_id):
         return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'Evidence file not found.'}}), 404
         
     investigation_id = evidence['investigation_id']
-    stored_name = evidence['stored_name'] or evidence['stored_filename']
+    stored_name = os.path.basename(evidence['stored_name'] or evidence['stored_filename'] or '')
     
     upload_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'instance', 'uploads')
-    file_path = os.path.join(upload_dir, stored_name) if stored_name else None
-    
-    if not file_path or not os.path.exists(file_path):
-        if stored_name:
-            ev_path = os.path.join(EVIDENCE_DIR, stored_name)
-            if os.path.exists(ev_path):
-                file_path = ev_path
-        if not file_path or not os.path.exists(file_path):
-            sample_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'sample_logs.csv')
-            if os.path.exists(sample_path):
-                file_path = sample_path
-            else:
-                conn.close()
-                return jsonify({'ok': False, 'error': {'code': 'FILE_NOT_FOUND', 'message': 'Physical evidence file missing on server.'}}), 404
+    file_path = None
+    if stored_name:
+        for base_dir in (EVIDENCE_DIR, cfg.UPLOAD_FOLDER, upload_dir):
+            cand = os.path.join(base_dir, stored_name)
+            if is_within_directory(base_dir, cand) and os.path.exists(cand):
+                file_path = cand
+                break
+
+    if not file_path:
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'FILE_NOT_FOUND', 'message': 'Physical evidence file missing on server.'}}), 404
             
     try:
         with open(file_path, 'r', encoding='utf-8') as f:
@@ -2791,7 +3139,8 @@ def process_evidence_endpoint(evidence_id):
         })
     except Exception as e:
         conn.close()
-        return jsonify({'ok': False, 'error': {'code': 'PROCESSING_ERROR', 'message': str(e)}}), 400
+        app.logger.exception('Evidence processing failed: %s', e)
+        return jsonify({'ok': False, 'error': {'code': 'PROCESSING_ERROR', 'message': 'Unable to process evidence file.'}}), 400
 
 @app.route('/api/investigations/<int:investigation_id>/events', methods=['GET'])
 def get_investigation_events(investigation_id):
@@ -2803,8 +3152,8 @@ def get_investigation_events(investigation_id):
     start_date = request.args.get('start_date', '').strip()
     end_date = request.args.get('end_date', '').strip()
     sort_order = request.args.get('sort', 'oldest').strip().lower()
-    page = int(request.args.get('page', 1))
-    per_page = int(request.args.get('per_page', 50))
+    page = max(1, request.args.get('page', 1, type=int) or 1)
+    per_page = max(1, min(200, request.args.get('per_page', 50, type=int) or 50))
     
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -2917,103 +3266,6 @@ def get_processing_summary(evidence_id):
         'data': dict(row)
     })
 
-@app.route('/api/investigations', methods=['GET', 'POST'])
-def handle_investigations():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    if request.method == 'POST':
-        data = request.get_json(silent=True)
-        if data is None:
-            conn.close()
-            return jsonify({'ok': False, 'error': {'code': 'INVALID_JSON', 'message': 'Invalid or incomplete JSON payload.'}}), 400
-        title = data.get('title', 'Untitled Investigation').strip()
-        case_reference = data.get('case_reference', '').strip()
-        notes = data.get('notes', '').strip()
-        
-        cursor.execute('''
-            INSERT INTO investigations (title, case_reference, notes, status)
-            VALUES (?, ?, ?, 'Open')
-        ''', (title, case_reference, notes))
-        conn.commit()
-        inv_id = cursor.lastrowid
-        cursor.execute('SELECT * FROM investigations WHERE id = ?', (inv_id,))
-        inv = dict(cursor.fetchone())
-        conn.close()
-        return jsonify({'ok': True, 'data': inv}), 201
-    else:
-        cursor.execute('SELECT * FROM investigations ORDER BY id DESC')
-        invs = [dict(row) for row in cursor.fetchall()]
-        conn.close()
-        return jsonify({'ok': True, 'data': {'investigations': invs}})
-
-@app.route('/api/investigations/<int:investigation_id>', methods=['GET'])
-def get_investigation_detail(investigation_id):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('SELECT * FROM investigations WHERE id = ?', (investigation_id,))
-    inv = cursor.fetchone()
-    if not inv:
-        conn.close()
-        return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'Investigation not found.'}}), 404
-    inv_dict = dict(inv)
-    
-    cursor.execute('SELECT * FROM evidence_files WHERE investigation_id = ?', (investigation_id,))
-    inv_dict['evidence_files'] = [dict(r) for r in cursor.fetchall()]
-    conn.close()
-    return jsonify({'ok': True, 'data': inv_dict})
-
-@app.route('/api/investigations/<int:investigation_id>/evidence', methods=['POST', 'GET'])
-def handle_investigation_evidence(investigation_id):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('SELECT * FROM investigations WHERE id = ?', (investigation_id,))
-    if not cursor.fetchone():
-        conn.close()
-        return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'Investigation not found.'}}), 404
-        
-    if request.method == 'POST':
-        if 'file' not in request.files:
-            conn.close()
-            return jsonify({'ok': False, 'error': {'code': 'NO_FILE', 'message': 'No file part in the request.'}}), 400
-        file = request.files['file']
-        if file.filename == '':
-            conn.close()
-            return jsonify({'ok': False, 'error': {'code': 'NO_FILE', 'message': 'No file selected.'}}), 400
-            
-        if not file.filename.lower().endswith('.csv'):
-            conn.close()
-            return jsonify({'ok': False, 'error': {'code': 'INVALID_FORMAT', 'message': 'Please upload a .csv file.'}}), 400
-            
-        content_bytes = file.read()
-        file.seek(0)
-        sha256_hash = hashlib.sha256(content_bytes).hexdigest()
-        size_bytes = len(content_bytes)
-        
-        stored_name = f"inv_{investigation_id}_{int(datetime.now().timestamp())}_{file.filename}"
-        upload_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'instance', 'uploads')
-        os.makedirs(upload_dir, exist_ok=True)
-        file_dest_path = os.path.join(upload_dir, stored_name)
-        with open(file_dest_path, 'wb') as f_out:
-            f_out.write(content_bytes)
-        
-        cursor.execute('''
-            INSERT INTO evidence_files (investigation_id, original_name, stored_name, sha256, size_bytes, status)
-            VALUES (?, ?, ?, ?, ?, 'Pending')
-        ''', (investigation_id, file.filename, stored_name, sha256_hash, size_bytes))
-        conn.commit()
-        ev_id = cursor.lastrowid
-        
-        cursor.execute('SELECT * FROM evidence_files WHERE id = ?', (ev_id,))
-        ev = dict(cursor.fetchone())
-        conn.close()
-        return jsonify({'ok': True, 'data': ev}), 201
-    else:
-        cursor.execute('SELECT * FROM evidence_files WHERE investigation_id = ?', (investigation_id,))
-        evs = [dict(r) for r in cursor.fetchall()]
-        conn.close()
-        return jsonify({'ok': True, 'data': {'evidence_files': evs}})
-
 if __name__ == '__main__':
-    # Production vs Development debug settings (SECURITY-4 Section 4.1)
-    # Disable Werkzeug reloader on Windows to prevent daemon thread stderr lock errors on shutdown
-    app.run(debug=cfg.DEBUG, use_reloader=False, host='127.0.0.1' if cfg.DEBUG else '0.0.0.0', port=5000)
+    # Bind strictly to localhost when running Flask's built-in server; use Waitress/Gunicorn in production (ST-BB-018)
+    app.run(debug=cfg.DEBUG, use_reloader=False, host='127.0.0.1', port=5000)
