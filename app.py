@@ -6,7 +6,7 @@ import uuid
 import hashlib
 from flask import Flask, render_template, request, jsonify, send_file, Response, after_this_request
 import hashlib
-from datetime import datetime
+from datetime import datetime, timedelta
 from flask import Flask, render_template, request, jsonify, Response
 import time
 from flask import Flask, render_template, request, jsonify, Response
@@ -15,7 +15,7 @@ import uuid
 import secrets
 import time
 from functools import wraps
-from datetime import datetime
+from datetime import datetime, timedelta
 from flask import Flask, render_template, request, jsonify, send_file, Response, session
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -80,11 +80,29 @@ def add_security_headers(response):
 app.after_request(add_security_headers)
 
 # Secure Session Configuration & Environment Variable Validation
-app.secret_key = os.environ.get('FLASK_SECRET_KEY')
+app.secret_key = os.environ.get('FLASK_SECRET_KEY') or os.environ.get('SECRET_KEY')
 if not app.secret_key:
     if os.environ.get('FLASK_ENV') == 'production':
         raise RuntimeError("CRITICAL: FLASK_SECRET_KEY environment variable is missing in production!")
     app.secret_key = secrets.token_hex(32)
+
+
+@app.before_request
+def block_sensitive_file_access():
+    """Block HTTP access to .env, hidden dotfiles, git metadata, databases, and source files."""
+    from urllib.parse import unquote
+    raw_path = unquote(request.path or '').replace('\\', '/').lower()
+    segments = [seg for seg in raw_path.split('/') if seg]
+    blocked_names = {
+        '.env', '.env.local', '.env.production', '.env.development', '.env.example',
+        'config.py', 'database.py', 'app.py', '.gitignore',
+    }
+    blocked_exts = ('.env', '.db', '.sqlite', '.sqlite3', '.pem', '.key', '.pyc')
+    for seg in segments:
+        if seg.startswith('.') or seg in blocked_names or seg.endswith(blocked_exts):
+            client_ip = request.remote_addr or 'unknown'
+            log_security_event('SENSITIVE_FILE_ACCESS_BLOCKED', 'High', f'Blocked request to sensitive path: {request.path}', client_ip)
+            return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'Access denied.'}}), 403
 
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
@@ -660,13 +678,21 @@ def verify_totp(secret, code):
     if not secret or not code:
         return False
     code = str(code).strip()
-    return hmac.compare_digest(get_totp_token(secret, offset=0), code)
+    if not code.isdigit() or len(code) != 6:
+        return False
+    return any(hmac.compare_digest(get_totp_token(secret, offset=off), code) for off in (-1, 0, 1))
 
 def send_otp_email(to_email, username, otp_code):
-    sender_email = os.environ.get('SMTP_EMAIL', 'hamdankaleem2007@gmail.com')
-    app_password = os.environ.get('SMTP_APP_PASSWORD', '')
+    sender_email = os.environ.get('SMTP_EMAIL', '').strip()
+    app_password = (
+        os.environ.get('SMTP_APP_PASSWORD')
+        or os.environ.get('SHADOWTRACE_OTP_KEY')
+        or ''
+    ).replace(' ', '').strip()
+    if not sender_email:
+        return False, 'SMTP_EMAIL is not configured in .env.'
     if not app_password:
-        return False, 'SMTP_APP_PASSWORD is not configured in environment.'
+        return False, 'SMTP_APP_PASSWORD is not configured in .env.'
 
     msg = MIMEMultipart('alternative')
     msg['Subject'] = f'ShadowTrace SOC — Verification Code: {otp_code}'
@@ -686,20 +712,50 @@ def send_otp_email(to_email, username, otp_code):
       <p style="font-size:12px;color:#64748b;margin:0;">
         <strong>ShadowTrace SOC Security Team</strong><br/>
         The Three Bugs Cybersecurity Operations<br/>
-        Automated Security Notification · {sender_email}
+        Automated Security Notification
       </p>
     </div>
     """
     msg.attach(MIMEText(html_body, 'html'))
 
+    import ssl
+
+    def _smtp_auth_plain(server):
+        """Use single AUTH PLAIN so Gmail 535 BadCredentials is not masked as Connection closed."""
+        server.user = sender_email
+        server.password = app_password
+        code, resp = server.auth('PLAIN', server.auth_plain, initial_response_ok=True)
+        if code not in (235, 503):
+            raise smtplib.SMTPAuthenticationError(code, resp)
+
+    ctx = ssl.create_default_context()
+    last_err = None
+
+    # Attempt 1: Direct SSL on port 465
     try:
-        with smtplib.SMTP('smtp.gmail.com', 587, timeout=10) as server:
-            server.starttls()
-            server.login(sender_email, app_password)
+        with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=15, context=ctx) as server:
+            server.ehlo()
+            _smtp_auth_plain(server)
             server.sendmail(sender_email, [to_email], msg.as_string())
         return True, 'OTP sent'
+    except smtplib.SMTPAuthenticationError:
+        return False, 'Gmail rejected the SMTP email or App Password (535 BadCredentials). Ensure SMTP_EMAIL in .env is the exact Gmail account where the App Password was generated.'
     except Exception as e:
-        return False, str(e)
+        last_err = f'Port 465: {e}'
+
+    # Attempt 2: Fallback to STARTTLS on port 587
+    try:
+        with smtplib.SMTP('smtp.gmail.com', 587, timeout=15) as server:
+            server.ehlo()
+            server.starttls(context=ctx)
+            server.ehlo()
+            _smtp_auth_plain(server)
+            server.sendmail(sender_email, [to_email], msg.as_string())
+        return True, 'OTP sent'
+    except smtplib.SMTPAuthenticationError:
+        return False, 'Gmail rejected the SMTP email or App Password (535 BadCredentials). Ensure SMTP_EMAIL in .env is the exact Gmail account where the App Password was generated.'
+    except Exception as e:
+        return False, f'SMTP connection failed ({last_err} | Port 587: {e})'
 
 
 @app.route('/api/auth/mfa/setup', methods=['POST'])
@@ -772,12 +828,26 @@ def api_forgot_password_lookup():
     })
 
 
+def _ensure_reset_tokens_table(cursor):
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS password_reset_tokens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            token TEXT UNIQUE NOT NULL,
+            method TEXT NOT NULL,
+            expires_at DATETIME NOT NULL,
+            used INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+    ''')
+
+
 @app.route('/api/auth/forgot-password/verify-code', methods=['POST'])
 def api_forgot_password_verify_code():
     data = request.get_json(silent=True) or {}
     username = (data.get('username') or '').strip()
     code = (data.get('code') or '').strip()
-    method = (data.get('method') or 'email').strip()
+    method = (data.get('method') or 'email').strip().lower()
 
     if not username or not code:
         return jsonify({'ok': False, 'error': {'code': 'MISSING_FIELDS', 'message': 'Username and 6-digit code are required.'}}), 400
@@ -786,6 +856,7 @@ def api_forgot_password_verify_code():
 
     conn = get_db_connection()
     cursor = conn.cursor()
+    _ensure_reset_tokens_table(cursor)
     cursor.execute('SELECT id, totp_secret FROM users WHERE username = ?', (username,))
     user = cursor.fetchone()
     if not user:
@@ -800,18 +871,40 @@ def api_forgot_password_verify_code():
         otp_row = cursor.fetchone()
         if otp_row and datetime.fromisoformat(otp_row['expires_at']) > datetime.utcnow():
             verified = True
+            cursor.execute('UPDATE otp_codes SET used = 1 WHERE id = ?', (otp_row['id'],))
 
-    conn.close()
     if not verified:
+        conn.close()
         return jsonify({'ok': False, 'error': {'code': 'INVALID_CODE', 'message': 'Wrong or expired 6-digit verification code.'}}), 400
 
-    return jsonify({'ok': True, 'data': {'verified': True, 'message': 'Code verified! You can now set a new password.'}})
+    # Issue a verified reset token valid for 15 minutes so TOTP/OTP does not expire while typing the new password
+    reset_token = secrets.token_urlsafe(32)
+    expires_at = datetime.utcnow() + timedelta(minutes=15)
+    cursor.execute(
+        'INSERT INTO password_reset_tokens (user_id, token, method, expires_at, used) VALUES (?, ?, ?, ?, 0)',
+        (user['id'], reset_token, method, expires_at.isoformat())
+    )
+    conn.commit()
+    conn.close()
+
+    session['pw_reset_token'] = reset_token
+    session['pw_reset_user'] = username
+
+    return jsonify({
+        'ok': True,
+        'data': {
+            'verified': True,
+            'reset_token': reset_token,
+            'message': 'Code verified! You can now set a new password.'
+        }
+    })
 
 
 @app.route('/api/auth/forgot-password/request', methods=['POST'])
 def api_forgot_password_request():
     data = request.get_json(silent=True) or {}
     username = (data.get('username') or '').strip()
+    requested_method = (data.get('method') or '').strip().lower()
     if not username:
         return jsonify({'ok': False, 'error': {'code': 'MISSING_USER', 'message': 'Username is required.'}}), 400
     if session.get('user_id') and username != session.get('username'):
@@ -819,31 +912,50 @@ def api_forgot_password_request():
 
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute('SELECT id, username, email, mfa_enabled FROM users WHERE username = ?', (username,))
+    cursor.execute('SELECT id, username, email, totp_secret, mfa_enabled FROM users WHERE username = ?', (username,))
     user = cursor.fetchone()
     if not user:
         conn.close()
         return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'User not found.'}}), 404
 
-    if user['mfa_enabled']:
+    has_totp = bool(user['totp_secret'])
+    has_email = bool(user['email'])
+
+    if requested_method == 'totp':
         conn.close()
+        if not has_totp:
+            return jsonify({'ok': False, 'error': {'code': 'NO_TOTP', 'message': 'Google Authenticator is not connected to this account.'}}), 400
         return jsonify({'ok': True, 'data': {'method': 'totp', 'message': 'Enter the 6-digit code from your Google Authenticator app.'}})
 
-    if not user['email']:
+    if requested_method == 'email' or (not requested_method and has_email):
+        if not has_email:
+            conn.close()
+            return jsonify({'ok': False, 'error': {'code': 'NO_EMAIL', 'message': 'No email address is configured for this account.'}}), 400
+
+        otp_code = f"{int.from_bytes(os.urandom(3), 'big') % 1000000:06d}"
+        expires_at = datetime.utcnow() + timedelta(minutes=10)
+        cursor.execute('UPDATE otp_codes SET used = 1 WHERE user_id = ? AND used = 0', (user['id'],))
+        cursor.execute('INSERT INTO otp_codes (user_id, code, expires_at) VALUES (?, ?, ?)', (user['id'], otp_code, expires_at.isoformat()))
+        conn.commit()
         conn.close()
-        return jsonify({'ok': False, 'error': {'code': 'NO_RECOVERY', 'message': 'Neither Google Authenticator nor an email address is configured for this account. Contact your SOC Admin.'}}), 400
 
-    otp_code = f"{int.from_bytes(os.urandom(3), 'big') % 1000000:06d}"
-    expires_at = datetime.utcnow() + timedelta(minutes=10)
-    cursor.execute('INSERT INTO otp_codes (user_id, code, expires_at) VALUES (?, ?, ?)', (user['id'], otp_code, expires_at.isoformat()))
-    conn.commit()
+        ok, err_msg = send_otp_email(user['email'], user['username'], otp_code)
+        if not ok:
+            return jsonify({'ok': False, 'error': {'code': 'EMAIL_FAILED', 'message': f'Could not send OTP email: {err_msg}'}}), 500
+
+        email = user['email']
+        masked_email = email
+        if '@' in email:
+            local, dom = email.split('@', 1)
+            masked_email = (local[:2] + '***@' + dom) if len(local) > 2 else ('***@' + dom)
+
+        return jsonify({'ok': True, 'data': {'method': 'email', 'message': f'A 6-digit OTP has been sent to {masked_email}.'}})
+
     conn.close()
+    if has_totp:
+        return jsonify({'ok': True, 'data': {'method': 'totp', 'message': 'Enter the 6-digit code from your Google Authenticator app.'}})
 
-    ok, err_msg = send_otp_email(user['email'], user['username'], otp_code)
-    if not ok:
-        return jsonify({'ok': False, 'error': {'code': 'EMAIL_FAILED', 'message': f'Could not send OTP email: {err_msg}'}}), 500
-
-    return jsonify({'ok': True, 'data': {'method': 'email', 'message': f'A 6-digit OTP has been sent to {user["email"]}.'}})
+    return jsonify({'ok': False, 'error': {'code': 'NO_RECOVERY', 'message': 'Neither Google Authenticator nor an email address is configured for this account. Contact your SOC Admin.'}}), 400
 
 
 @app.route('/api/auth/forgot-password/reset', methods=['POST'])
@@ -851,6 +963,9 @@ def api_forgot_password_reset():
     data = request.get_json(silent=True) or {}
     username = (data.get('username') or '').strip()
     code = (data.get('code') or '').strip()
+    reset_token = (data.get('reset_token') or '').strip()
+    if not reset_token and session.get('pw_reset_user') == username:
+        reset_token = (session.get('pw_reset_token') or '').strip()
     new_password = data.get('new_password') or ''
 
     if session.get('user_id') and username != session.get('username'):
@@ -862,6 +977,7 @@ def api_forgot_password_reset():
 
     conn = get_db_connection()
     cursor = conn.cursor()
+    _ensure_reset_tokens_table(cursor)
     cursor.execute('SELECT id, password_hash, totp_secret, mfa_enabled FROM users WHERE username = ?', (username,))
     user = cursor.fetchone()
     if not user:
@@ -869,18 +985,36 @@ def api_forgot_password_reset():
         return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'User not found.'}}), 404
 
     verified = False
-    if user['mfa_enabled'] and verify_totp(user['totp_secret'], code):
-        verified = True
-    else:
-        cursor.execute('SELECT id, expires_at FROM otp_codes WHERE user_id = ? AND code = ? AND used = 0 ORDER BY id DESC LIMIT 1', (user['id'], code))
-        otp_row = cursor.fetchone()
-        if otp_row and datetime.fromisoformat(otp_row['expires_at']) > datetime.utcnow():
+    token_row_id = None
+    otp_row_id = None
+    used_method = 'mfa'
+
+    if reset_token:
+        cursor.execute(
+            'SELECT id, method, expires_at FROM password_reset_tokens WHERE user_id = ? AND token = ? AND used = 0 ORDER BY id DESC LIMIT 1',
+            (user['id'], reset_token)
+        )
+        tok_row = cursor.fetchone()
+        if tok_row and datetime.fromisoformat(tok_row['expires_at']) > datetime.utcnow():
             verified = True
-            cursor.execute('UPDATE otp_codes SET used = 1 WHERE id = ?', (otp_row['id'],))
+            token_row_id = tok_row['id']
+            used_method = tok_row['method']
+
+    if not verified and code:
+        if user['totp_secret'] and verify_totp(user['totp_secret'], code):
+            verified = True
+            used_method = 'totp'
+        else:
+            cursor.execute('SELECT id, expires_at FROM otp_codes WHERE user_id = ? AND code = ? AND used = 0 ORDER BY id DESC LIMIT 1', (user['id'], code))
+            otp_row = cursor.fetchone()
+            if otp_row and datetime.fromisoformat(otp_row['expires_at']) > datetime.utcnow():
+                verified = True
+                otp_row_id = otp_row['id']
+                used_method = 'email'
 
     if not verified:
         conn.close()
-        return jsonify({'ok': False, 'error': {'code': 'INVALID_CODE', 'message': 'Invalid or expired verification code.'}}), 400
+        return jsonify({'ok': False, 'error': {'code': 'INVALID_CODE', 'message': 'Verification session expired or invalid. Please verify again.'}}), 400
 
     # Check last 5 passwords (current + last 4 in history)
     if check_password_hash(user['password_hash'], new_password):
@@ -893,12 +1027,20 @@ def api_forgot_password_reset():
             conn.close()
             return jsonify({'ok': False, 'error': {'code': 'PASSWORD_REUSED', 'message': 'This password was already used and is in your last 5 passwords. Please choose a different password.'}}), 400
 
-    # Record old password in history
+    # Record old password in history and update password
     cursor.execute('INSERT INTO password_history (user_id, password_hash) VALUES (?, ?)', (user['id'], user['password_hash']))
     cursor.execute('UPDATE users SET password_hash = ? WHERE id = ?', (generate_password_hash(new_password), user['id']))
+    if token_row_id is not None:
+        cursor.execute('UPDATE password_reset_tokens SET used = 1 WHERE id = ?', (token_row_id,))
+    if otp_row_id is not None:
+        cursor.execute('UPDATE otp_codes SET used = 1 WHERE id = ?', (otp_row_id,))
     conn.commit()
     conn.close()
-    log_security_event('PASSWORD_RESET_MFA', 'Medium', f'Password reset via MFA/OTP for {username}', request.remote_addr or 'unknown')
+
+    session.pop('pw_reset_token', None)
+    session.pop('pw_reset_user', None)
+
+    log_security_event('PASSWORD_RESET_MFA', 'Medium', f'Password reset via {used_method.upper()} for {username}', request.remote_addr or 'unknown')
     return jsonify({'ok': True, 'data': {'message': 'Password reset successfully. You can now log in.'}})
 
 
