@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="csrf-token" content="{{ csrf_token }}" />
 <title>ShadowTrace — The Three Bugs Security Console</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -11,8 +12,8 @@
 <link rel="stylesheet" href="{{ url_for('static', filename='css/three_bugs.css') }}" />
 <link rel="stylesheet" href="{{ url_for('static', filename='css/cyber_neu_patch.css') }}" />
 <link rel="icon" type="image/jpeg" href="{{ url_for('static', filename='logo.jpeg') }}" />
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js" crossorigin="anonymous"></script>
 </head>
 <body>
 
@@ -122,7 +123,6 @@
         <span class="status-dot"></span>
         <span id="engineStatus">Engine Idle</span>
       </div>
-      <div class="version">v0.2 · The Three Bugs</div>
     </div>
   </aside>
 
@@ -219,22 +219,14 @@
       <div class="grid-2">
         <div class="card">
           <div class="card-head">
-            <div>
-              <h3>Event Classification</h3>
-              <p class="card-sub">Normal vs. suspicious distribution</p>
-            </div>
-            <div class="card-chip cyan">Realtime</div>
+            <h3>Event Classification</h3>
           </div>
           <div class="chart-wrap"><canvas id="chartNormalVsSuspicious"></canvas></div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <div>
-              <h3>Severity Breakdown</h3>
-              <p class="card-sub">Events grouped by severity level</p>
-            </div>
-            <div class="card-chip violet">Rules Engine</div>
+            <h3>Severity Breakdown</h3>
           </div>
           <div class="chart-wrap"><canvas id="chartSeverity"></canvas></div>
         </div>
@@ -242,11 +234,7 @@
 
       <div class="card">
         <div class="card-head">
-          <div>
-            <h3>Event Activity Timeline</h3>
-            <p class="card-sub">Events over time from the current analysis run</p>
-          </div>
-          <div class="card-chip emerald">Timeline</div>
+          <h3>Event Activity Timeline</h3>
         </div>
         <div class="chart-wrap tall"><canvas id="chartTimeline"></canvas></div>
       </div>
@@ -254,10 +242,7 @@
       <div class="grid-2">
         <div class="card">
           <div class="card-head">
-            <div>
-              <h3>Recent Activity</h3>
-              <p class="card-sub">Latest 10 log events</p>
-            </div>
+            <h3>Recent Activity</h3>
             <i data-lucide="activity" class="card-head-icon"></i>
           </div>
           <div class="table-scroll">
@@ -276,25 +261,22 @@
 
         <div class="card">
           <div class="card-head">
-            <div>
-              <h3>Quick Actions</h3>
-              <p class="card-sub">Common operations</p>
-            </div>
+            <h3>Quick Actions</h3>
           </div>
           <div class="quick-actions">
             <button class="qa" id="qaUpload">
               <div class="qa-icon cyan"><i data-lucide="upload-cloud"></i></div>
-              <div class="qa-text"><strong>Upload & Analyze</strong><span>Import a CSV log file</span></div>
+              <div class="qa-text"><strong>Upload & Analyze</strong><span>Import CSV log file</span></div>
               <i data-lucide="arrow-right" class="qa-arrow"></i>
             </button>
             <button class="qa" id="qaSample">
               <div class="qa-icon violet"><i data-lucide="flask-conical"></i></div>
-              <div class="qa-text"><strong>Run Live Simulation</strong><span>Real-time AI-generated SOC attack stream</span></div>
+              <div class="qa-text"><strong>Run Simulation</strong><span>Generate sample attack stream</span></div>
               <i data-lucide="arrow-right" class="qa-arrow"></i>
             </button>
             <button class="qa" id="qaThreats">
               <div class="qa-icon rose"><i data-lucide="shield-alert"></i></div>
-              <div class="qa-text"><strong>View Detected Threats</strong><span>Inspect flagged events</span></div>
+              <div class="qa-text"><strong>Detected Threats</strong><span>Inspect flagged events</span></div>
               <i data-lucide="arrow-right" class="qa-arrow"></i>
             </button>
           </div>
@@ -640,30 +622,26 @@
       </div>
     </section>
 
-    <!-- ================= REPORTS & EXPORT (Member 4) ================= -->
+    <!-- ================= REPORTS & EXPORT ================= -->
     <section class="view" id="view-reports">
       <div class="card" style="margin-bottom:20px;">
         <div class="card-head">
-          <div>
-            <h3>Investigation Reports &amp; Export</h3>
-            <p class="card-sub">Preview, generate PDF, or export CSV data for any analysis run</p>
-          </div>
-          <div class="card-chip cyan">Reports</div>
+          <h3>Reports &amp; Export</h3>
         </div>
 
         <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:22px;">
-          <span class="modal-label" style="margin:0;white-space:nowrap;">Run ID</span>
+          <span class="modal-label" style="margin:0;white-space:nowrap;">Run</span>
           <select id="reportRunId" class="select" style="min-width: 220px; font-family: 'JetBrains Mono', monospace;">
             <option value="1">Run #1 (Default)</option>
           </select>
-          <button class="btn ghost" onclick="previewReport()">
+          <button type="button" class="btn ghost" id="previewReportBtn">
             <i data-lucide="eye"></i> Preview
           </button>
-          <button class="btn ghost" onclick="verifyIntegrity()" style="color:#34d399;border-color:rgba(16,185,129,0.35);background:rgba(16,185,129,0.08);">
+          <button type="button" class="btn ghost" id="verifyIntegrityBtn" style="color:#34d399;border-color:rgba(16,185,129,0.35);background:rgba(16,185,129,0.08);">
             <i data-lucide="shield-check"></i> Verify SHA-256
           </button>
-          <button class="btn ghost" onclick="generatePDF()" style="color:#fb7185;border-color:rgba(244,63,94,0.35);background:rgba(244,63,94,0.08);">
-            <i data-lucide="download"></i> Download PDF Report
+          <button type="button" class="btn ghost" id="generatePdfBtn" style="color:#fb7185;border-color:rgba(244,63,94,0.35);background:rgba(244,63,94,0.08);">
+            <i data-lucide="download"></i> PDF Report
           </button>
         </div>
 
@@ -674,36 +652,29 @@
         </div>
 
         <!-- CSV Exports -->
-        <div class="card-head" style="border-bottom:1px solid var(--border);padding-bottom:14px;margin-bottom:16px;">
-          <div>
-            <h3>CSV Exports</h3>
-            <p class="card-sub">Download raw data in spreadsheet format</p>
-          </div>
+        <div class="card-head" style="border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:14px;">
+          <h3>CSV Exports</h3>
           <i data-lucide="download-cloud" class="card-head-icon"></i>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <button class="btn ghost" onclick="exportCSV('events')">
-            <i data-lucide="table"></i> Export Events CSV
+          <button type="button" class="btn ghost" id="exportEventsCsvBtn">
+            <i data-lucide="table"></i> Events CSV
           </button>
-          <button class="btn ghost" onclick="exportCSV('findings')">
-            <i data-lucide="shield-alert"></i> Export Findings CSV
+          <button type="button" class="btn ghost" id="exportFindingsCsvBtn">
+            <i data-lucide="shield-alert"></i> Findings CSV
           </button>
-          <button class="btn ghost" onclick="exportCSV('evidence')">
-            <i data-lucide="file-box"></i> Export Evidence CSV
+          <button type="button" class="btn ghost" id="exportEvidenceCsvBtn">
+            <i data-lucide="file-box"></i> Evidence CSV
           </button>
         </div>
       </div>
     </section>
 
-    <!-- ================= AUDIT TRAIL (Member 4) ================= -->
+    <!-- ================= AUDIT TRAIL ================= -->
     <section class="view" id="view-audit">
       <div class="card">
         <div class="card-head">
-          <div>
-            <h3>Audit Trail &amp; Activity History</h3>
-            <p class="card-sub">Chronological log of all important actions performed in ShadowTrace</p>
-          </div>
-          <div class="card-chip violet">Audit</div>
+          <h3>Audit Trail</h3>
         </div>
 
         <!-- Filters -->
@@ -724,10 +695,10 @@
             <label for="auditDateTo" style="color: #a78bfa;" title="Filter End Date"><i data-lucide="calendar" style="width:13px;height:13px;margin-right:4px;"></i>To:</label>
             <input type="date" id="auditDateTo" title="End Date (To)" aria-label="To Date">
           </div>
-          <button class="btn primary" onclick="loadAuditTrail()">
+          <button type="button" class="btn primary" id="auditFilterBtn">
             <i data-lucide="filter"></i> Filter
           </button>
-          <button class="btn ghost" onclick="document.getElementById('auditActionFilter').value='';document.getElementById('auditDateFrom').value='';document.getElementById('auditDateTo').value='';loadAuditTrail()">
+          <button type="button" class="btn ghost" id="auditResetBtn">
             <i data-lucide="rotate-ccw"></i> Reset
           </button>
         </div>
@@ -774,7 +745,6 @@
               <div class="neu-icon-badge cyan"><i data-lucide="key-round"></i></div>
               <div>
                 <h3 class="card-title">Account Security</h3>
-                <p class="card-sub">Manage credentials & active session security (Member 1)</p>
               </div>
             </div>
             <span class="status-pill status-open" id="settingsUserRoleBadge">Analyst</span>
@@ -785,13 +755,13 @@
               <span class="modal-val font-mono" id="settingsUsername">Not Logged In</span>
             </div>
 
-            <form id="changeUsernameForm" autocomplete="off" onsubmit="return false;" style="margin-bottom: 20px; padding-bottom: 18px; border-bottom: 1px solid var(--border);">
+            <form id="changeUsernameForm" autocomplete="off" style="margin-bottom: 20px; padding-bottom: 18px; border-bottom: 1px solid var(--border);">
               <div class="form-group" style="margin-bottom: 10px;">
-                <label class="modal-label" for="newUsernameInput">Change Username (min 3 chars)</label>
+                <label class="modal-label" for="newUsernameInput">Username</label>
                 <div style="display: flex; gap: 10px;">
                   <div class="neu-input-wrap" style="flex: 1;">
                     <i data-lucide="user-pen" class="input-icon"></i>
-                    <input type="text" id="newUsernameInput" class="neu-input" placeholder="Enter new username" minlength="3" required />
+                    <input type="text" id="newUsernameInput" class="neu-input" placeholder="New username (min 3 chars)" minlength="3" required />
                   </div>
                   <button type="submit" class="btn secondary" id="changeUsernameBtn" style="white-space: nowrap;">
                     <i data-lucide="save"></i> Update
@@ -800,25 +770,25 @@
               </div>
             </form>
 
-            <form id="changePasswordForm" autocomplete="off" onsubmit="return false;">
+            <form id="changePasswordForm" autocomplete="off">
               <div class="form-group" style="margin-bottom: 12px;">
                 <label class="modal-label" for="currentPasswordInput">Current Password</label>
                 <div class="neu-input-wrap">
                   <i data-lucide="lock" class="input-icon"></i>
-                  <input type="password" id="currentPasswordInput" class="neu-input" placeholder="Enter current password" required />
+                  <input type="password" id="currentPasswordInput" class="neu-input" placeholder="Current password" required />
                 </div>
               </div>
 
               <div class="form-group" style="margin-bottom: 12px;">
-                <label class="modal-label" for="newPasswordInput">New Password (min 8 chars)</label>
+                <label class="modal-label" for="newPasswordInput">New Password</label>
                 <div class="neu-input-wrap">
                   <i data-lucide="shield-alert" class="input-icon"></i>
-                  <input type="password" id="newPasswordInput" class="neu-input" placeholder="New secure password" minlength="8" required />
+                  <input type="password" id="newPasswordInput" class="neu-input" placeholder="Min 8 characters" minlength="8" required />
                 </div>
               </div>
 
               <div class="form-group" style="margin-bottom: 18px;">
-                <label class="modal-label" for="confirmPasswordInput">Confirm New Password</label>
+                <label class="modal-label" for="confirmPasswordInput">Confirm Password</label>
                 <div class="neu-input-wrap">
                   <i data-lucide="shield-check" class="input-icon"></i>
                   <input type="password" id="confirmPasswordInput" class="neu-input" placeholder="Repeat new password" minlength="8" required />
@@ -835,12 +805,12 @@
               </div>
             </form>
 
-            <!-- Google Authenticator MFA Setup -->
+            <!-- MFA Setup -->
             <div style="margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border);">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
                 <div>
-                  <div style="font-weight:700;font-size:13.5px;color:var(--txt-0);">Multi-Factor Authentication (MFA)</div>
-                  <div style="font-size:11.5px;color:var(--txt-2);">Optional for login; supports Google Auth &amp; Email OTP</div>
+                  <div style="font-weight:700;font-size:13.5px;color:var(--txt-0);">Two-Factor Authentication</div>
+                  <div style="font-size:11.5px;color:var(--txt-2);">Google Auth &amp; Email OTP</div>
                 </div>
                 <div style="display:flex;gap:8px;">
                   <button type="button" class="btn ghost" id="toggleMfaBtn" style="font-size:12px;">
@@ -970,7 +940,7 @@
           </div>
 
           <div id="rbacAdminControls">
-            <form id="createUserForm" onsubmit="return false;" style="display: grid; grid-template-columns: 1fr 1fr 1fr 120px auto; gap: 10px; align-items: end; margin-bottom: 18px;">
+            <form id="createUserForm" style="display: grid; grid-template-columns: 1fr 1fr 1fr 120px auto; gap: 10px; align-items: end; margin-bottom: 18px;">
               <div>
                 <label class="modal-label" for="newSocUsername">Username</label>
                 <div class="neu-input-wrap">
@@ -1108,14 +1078,14 @@
           <p class="card-sub" id="cyberDialogSub" style="margin: 0; font-size: 11px;">The Three Bugs SOC Intelligence</p>
         </div>
       </div>
-      <button class="icon-btn" id="cyberDialogCloseBtn" onclick="closeCyberDialog()"><i data-lucide="x"></i></button>
+      <button type="button" class="icon-btn" id="cyberDialogCloseBtn"><i data-lucide="x"></i></button>
     </div>
     <div class="modal-body" style="padding-top: 4px;">
       <div id="cyberDialogBody" style="font-size: 13.5px; color: var(--txt-1); line-height: 1.6; margin-bottom: 20px;">
         <!-- Dynamic Content injected here -->
       </div>
       <div style="display:flex; justify-content: flex-end; gap: 10px; border-top: 1px solid rgba(120,145,200,0.1); padding-top: 14px;">
-        <button class="btn primary sm" id="cyberDialogOkBtn" onclick="closeCyberDialog()" style="padding: 8px 20px; font-weight: 600;">
+        <button type="button" class="btn primary sm" id="cyberDialogOkBtn" style="padding: 8px 20px; font-weight: 600;">
           Acknowledge
         </button>
       </div>
@@ -1155,10 +1125,9 @@
       <div class="neu-card-header">
         <div class="neu-brand-badge">
           <i data-lucide="shield-check"></i>
-          <span>SHADOWTRACE CONSOLE</span>
+          <span>SHADOWTRACE</span>
         </div>
-        <h2 class="neu-login-title">Identity & Access Gate</h2>
-        <p class="neu-login-sub">Role-Based Security Console · The Three Bugs</p>
+        <h2 class="neu-login-title">Sign In</h2>
       </div>
 
       <div class="neu-alert-box" id="loginAlertBox" style="display: none;">
@@ -1166,43 +1135,43 @@
         <span id="loginAlertText">Invalid username or password.</span>
       </div>
 
-      <form id="neuLoginForm" autocomplete="off" onsubmit="return false;">
+      <form id="neuLoginForm" autocomplete="off">
         <!-- Username input well -->
         <div class="neu-field">
-          <label class="neu-label" for="neuUsername">Operator Username</label>
+          <label class="neu-label" for="neuUsername">Username</label>
           <div class="neu-input-well">
             <i data-lucide="user" class="neu-field-icon"></i>
-            <input type="text" id="neuUsername" class="neu-input-inner" placeholder="admin / analyst / viewer" required autofocus />
+            <input type="text" id="neuUsername" class="neu-input-inner" placeholder="Enter username" required autofocus />
           </div>
         </div>
 
         <!-- Password input well -->
         <div class="neu-field">
           <div style="display: flex; justify-content: space-between; align-items: center;">
-            <label class="neu-label" for="neuPassword">Secure Keyphrase</label>
+            <label class="neu-label" for="neuPassword">Password</label>
             <button type="button" class="neu-toggle-pwd" id="togglePasswordBtn" title="Toggle password visibility">
               <i data-lucide="eye" id="togglePasswordIcon"></i>
             </button>
           </div>
           <div class="neu-input-well">
             <i data-lucide="lock" class="neu-field-icon"></i>
-            <input type="password" id="neuPassword" class="neu-input-inner" placeholder="••••••••••••" required />
+            <input type="password" id="neuPassword" class="neu-input-inner" placeholder="••••••••" required />
           </div>
         </div>
 
         <!-- Throttle lockout countdown banner -->
         <div class="neu-lockout-bar" id="loginLockoutBar" style="display: none;">
           <i data-lucide="clock"></i>
-          <span>Brute-force protection: Locked out. Try again in <strong id="lockoutTimer">60</strong>s</span>
+          <span>Locked out. Try again in <strong id="lockoutTimer">60</strong>s</span>
         </div>
 
         <!-- Action Button -->
         <button type="submit" class="neu-btn-submit" id="neuLoginSubmitBtn">
-          <span class="neu-btn-text">Authenticate & Enter</span>
+          <span class="neu-btn-text">Sign In</span>
           <i data-lucide="arrow-right" class="neu-btn-icon"></i>
         </button>
         <div style="text-align:center;margin-top:12px;">
-          <button type="button" id="loginForgotPwdBtn" style="background:none;border:none;color:var(--cyan);font-size:12px;text-decoration:underline;cursor:pointer;">Forgot Password? Reset via Google Auth / Email OTP</button>
+          <button type="button" id="loginForgotPwdBtn" style="background:none;border:none;color:var(--cyan);font-size:12px;text-decoration:underline;cursor:pointer;">Forgot password?</button>
         </div>
       </form>
     </div>
@@ -1223,239 +1192,6 @@
 
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 <script src="{{ url_for('static', filename='js/three_bugs.js') }}"></script>
-
-<!-- Member 4 — Reports, Export & Audit Trail JS -->
-<script>
-function showCyberDialog(title, contentHtml, type = 'info') {
-  const overlay = document.getElementById('cyberDialogOverlay');
-  const titleEl = document.getElementById('cyberDialogTitle');
-  const bodyEl = document.getElementById('cyberDialogBody');
-  const iconWrap = document.getElementById('cyberDialogIconWrap');
-  const icon = document.getElementById('cyberDialogIcon');
-  
-  if (!overlay || !titleEl || !bodyEl) return;
-  
-  titleEl.textContent = title;
-  bodyEl.innerHTML = contentHtml;
-  
-  // Color code based on type
-  if (type === 'success') {
-    iconWrap.style.borderColor = 'rgba(16, 185, 129, 0.5)';
-    iconWrap.style.background = 'rgba(16, 185, 129, 0.15)';
-    iconWrap.style.color = '#10b981';
-    icon.setAttribute('data-lucide', 'shield-check');
-  } else if (type === 'warning') {
-    iconWrap.style.borderColor = 'rgba(245, 158, 11, 0.5)';
-    iconWrap.style.background = 'rgba(245, 158, 11, 0.15)';
-    iconWrap.style.color = '#f59e0b';
-    icon.setAttribute('data-lucide', 'alert-triangle');
-  } else if (type === 'error') {
-    iconWrap.style.borderColor = 'rgba(244, 63, 94, 0.5)';
-    iconWrap.style.background = 'rgba(244, 63, 94, 0.15)';
-    iconWrap.style.color = '#f43f5e';
-    icon.setAttribute('data-lucide', 'shield-alert');
-  } else {
-    iconWrap.style.borderColor = 'rgba(34, 211, 238, 0.5)';
-    iconWrap.style.background = 'rgba(34, 211, 238, 0.15)';
-    iconWrap.style.color = '#22d3ee';
-    icon.setAttribute('data-lucide', 'info');
-  }
-  
-  overlay.classList.add('active');
-  if (window.lucide && lucide.createIcons) lucide.createIcons();
-}
-
-function closeCyberDialog() {
-  const overlay = document.getElementById('cyberDialogOverlay');
-  if (overlay) overlay.classList.remove('active');
-}
-
-document.addEventListener('DOMContentLoaded', () => {
-  const overlay = document.getElementById('cyberDialogOverlay');
-  if (overlay) {
-    overlay.addEventListener('click', (e) => {
-      if (e.target === overlay) closeCyberDialog();
-    });
-  }
-});
-
-function getRunId() {
-  const el = document.getElementById('reportRunId');
-  return el ? parseInt(el.value) || 1 : 1;
-}
-
-async function populateReportRuns() {
-  const select = document.getElementById('reportRunId');
-  if (!select) return;
-  try {
-    const res = await fetch('/api/runs');
-    const json = await res.json();
-    if (json.ok && json.data && json.data.length > 0) {
-      select.innerHTML = json.data.map(r => `
-        <option value="${r.id}">Run #${r.id} · ${r.filename} (${r.status})</option>
-      `).join('');
-    } else {
-      select.innerHTML = `<option value="0">No runs available (Load dataset first)</option>`;
-    }
-  } catch(e) {
-    console.warn('Could not populate runs:', e);
-  }
-}
-
-window.populateReportRuns = populateReportRuns;
-
-document.addEventListener('DOMContentLoaded', () => {
-  populateReportRuns();
-});
-
-async function previewReport() {
-  const id = getRunId();
-  const panel = document.getElementById('reportPreviewPanel');
-  const table = document.getElementById('reportPreviewTable');
-  try {
-    const res = await fetch(`/api/investigations/${id}/report`);
-    const json = await res.json();
-    if (!json.ok) {
-      showCyberDialog('Preview Generation Error', `<p style="color:#f87171;">Failed to load report preview: ${escapeHtml(json.error || 'Unknown error')}</p>`, 'error');
-      return;
-    }
-    const d = json.data;
-    const rows = [
-      ['Investigation ID', d.investigation_id],
-      ['Filename / Title', d.title],
-      ['Status', d.status],
-      ['Analyzed At', d.analyzed_at],
-      ['Total Records', d.total_records],
-      ['Valid Records', d.valid_records],
-      ['Invalid Records', d.invalid_records],
-      ['Suspicious Events', d.suspicious_count],
-      ['Total Log Events', d.event_count],
-      ['Threat Findings', d.findings_count],
-      ['Critical Alerts', d.critical_alerts],
-      ['High Alerts', d.high_alerts],
-    ];
-    table.innerHTML = rows.map(([k, v]) =>
-      `<tr>
-        <td style="padding:6px 10px;color:var(--text-muted);width:200px;">${k}</td>
-        <td style="padding:6px 10px;color:var(--text-primary);font-weight:500;">${v ?? 'N/A'}</td>
-      </tr>`
-    ).join('');
-    panel.style.display = 'block';
-  } catch(e) {
-    showCyberDialog('Preview Failed', `<p style="color:#f87171;">Failed to fetch report preview: ${escapeHtml(e.message || e)}</p>`, 'error');
-  }
-}
-
-async function verifyIntegrity() {
-  const id = getRunId();
-  try {
-    const res = await fetch(`/api/investigations/${id}/verify-integrity`);
-    const json = await res.json();
-    if (!json.ok && !json.status) {
-      showCyberDialog('Integrity Check Error', `<p style="color:#f87171;">${escapeHtml(json.error || json.message || 'Verification could not be completed.')}</p>`, 'error');
-      return;
-    }
-    
-    const isVerified = json.verified;
-    const badgeColor = isVerified ? '#10b981' : '#f43f5e';
-    const badgeBg = isVerified ? 'rgba(16,185,129,0.15)' : 'rgba(244,63,94,0.15)';
-    const badgeBorder = isVerified ? 'rgba(16,185,129,0.4)' : 'rgba(244,63,94,0.4)';
-    const statusText = isVerified ? 'VERIFIED · INTEGRITY INTACT' : (json.status || 'UNVERIFIED / TAMPERED');
-
-    const html = `
-      <div style="background: ${badgeBg}; border: 1px solid ${badgeBorder}; border-radius: 10px; padding: 12px 14px; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between;">
-        <span style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--txt-2); font-weight: 600;">Cryptographic State</span>
-        <span style="color: ${badgeColor}; font-weight: 700; font-size: 12px; font-family: 'JetBrains Mono', monospace; display: flex; align-items: center; gap: 6px;">
-          <span style="width: 7px; height: 7px; border-radius: 50%; background: ${badgeColor}; box-shadow: 0 0 8px ${badgeColor};"></span>
-          ${statusText}
-        </span>
-      </div>
-
-      <div style="background: rgba(6,10,22,0.7); border: 1px solid rgba(120,145,200,0.14); border-radius: 10px; padding: 14px; margin-bottom: 14px; font-family: 'JetBrains Mono', monospace; font-size: 11.5px;">
-        <div style="margin-bottom: 10px;">
-          <div style="color: var(--txt-2); font-size: 10px; text-transform: uppercase; margin-bottom: 3px; font-weight: 600;">Recorded SHA-256 Hash</div>
-          <div style="color: #22d3ee; word-break: break-all; background: rgba(34,211,238,0.06); padding: 6px 8px; border-radius: 6px; border: 1px solid rgba(34,211,238,0.15);">
-            ${escapeHtml(json.recorded_sha256 || 'None')}
-          </div>
-        </div>
-        <div>
-          <div style="color: var(--txt-2); font-size: 10px; text-transform: uppercase; margin-bottom: 3px; font-weight: 600;">Computed SHA-256 Hash</div>
-          <div style="color: #c4b5fd; word-break: break-all; background: rgba(139,92,246,0.06); padding: 6px 8px; border-radius: 6px; border: 1px solid rgba(139,92,246,0.15);">
-            ${escapeHtml(json.computed_sha256 || 'None')}
-          </div>
-        </div>
-      </div>
-
-      <p style="font-size: 12.5px; color: var(--txt-1); margin: 0; line-height: 1.5;">
-        ${escapeHtml(json.message || (isVerified ? 'Evidence integrity verified: file matches recorded SHA-256 hash.' : 'Warning: File checksum did not match the stored evidence hash.'))}
-      </p>
-    `;
-
-    showCyberDialog(`Evidence Integrity Check — Run #${id}`, html, isVerified ? 'success' : 'warning');
-  } catch(e) {
-    showCyberDialog('Verification Failed', `<p style="color:#f87171;">Integrity verification failed: ${escapeHtml(e.message || e)}</p>`, 'error');
-  }
-}
-
-async function generatePDF() {
-  const id = getRunId();
-  try {
-    const res = await fetch(`/api/investigations/${id}/reports`, { method: 'POST' });
-    if (!res.ok) {
-      const j = await res.json().catch(() => ({}));
-      showCyberDialog('Export Failed', `<p style="color:#f87171;">Failed to generate PDF: ${escapeHtml(j.error || 'Server error occurred.')}</p>`, 'error');
-      return;
-    }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = `shadowtrace_report_${id}.pdf`;
-    document.body.appendChild(a); a.click();
-    document.body.removeChild(a); URL.revokeObjectURL(url);
-    if (window.toast) {
-      window.toast('success', 'Download Started', `PDF report for Run #${id} generated.`);
-    }
-  } catch(e) {
-    showCyberDialog('Export Failed', `<p style="color:#f87171;">PDF generation failed: ${escapeHtml(e.message || e)}</p>`, 'error');
-  }
-}
-
-function exportCSV(type) {
-  const id = getRunId();
-  window.location.href = `/api/investigations/${id}/exports/${type}`;
-}
-
-async function loadAuditTrail() {
-  const actionType = document.getElementById('auditActionFilter').value;
-  const dateFrom   = document.getElementById('auditDateFrom').value;
-  const dateTo     = document.getElementById('auditDateTo').value;
-  const params = new URLSearchParams();
-  if (actionType) params.append('action_type', actionType);
-  if (dateFrom)   params.append('date_from', dateFrom);
-  if (dateTo)     params.append('date_to', dateTo);
-
-  const tbody = document.getElementById('auditTableBody');
-  tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:20px;">Loading…</td></tr>';
-  try {
-    const res = await fetch('/api/activity?' + params.toString());
-    const json = await res.json();
-    if (!json.ok || !json.data.length) {
-      tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:30px;">No activity records found.</td></tr>';
-      return;
-    }
-    tbody.innerHTML = json.data.map((row, i) => `
-      <tr>
-        <td>${i + 1}</td>
-        <td>${row.timestamp}</td>
-        <td><span class="sev-badge sev-medium" style="font-size:11px;">${row.action_type}</span></td>
-        <td>${row.description || '—'}</td>
-        <td>${row.related_record_type || '—'}</td>
-        <td>${row.related_record_id ?? '—'}</td>
-      </tr>`).join('');
-  } catch(e) {
-    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:#ef4444;padding:20px;">Error loading activity: ${e}</td></tr>`;
-  }
-}
-</script>
+<script src="{{ url_for('static', filename='js/reports_audit.js') }}"></script>
 </body>
 </html>

@@ -28,7 +28,10 @@ def init_db():
             role TEXT NOT NULL DEFAULT 'Analyst',
             email TEXT DEFAULT '',
             totp_secret TEXT DEFAULT '',
+            pending_totp_secret TEXT DEFAULT '',
             mfa_enabled INTEGER NOT NULL DEFAULT 0,
+            session_version INTEGER NOT NULL DEFAULT 1,
+            last_totp_step INTEGER NOT NULL DEFAULT 0,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
     ''')
@@ -37,7 +40,10 @@ def init_db():
     for col_def in [
         "ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN totp_secret TEXT DEFAULT ''",
-        "ALTER TABLE users ADD COLUMN mfa_enabled INTEGER NOT NULL DEFAULT 0"
+        "ALTER TABLE users ADD COLUMN pending_totp_secret TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN mfa_enabled INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE users ADD COLUMN last_totp_step INTEGER NOT NULL DEFAULT 0"
     ]:
         try:
             cursor.execute(col_def)
@@ -51,7 +57,21 @@ def init_db():
             code TEXT NOT NULL,
             expires_at DATETIME NOT NULL,
             used INTEGER NOT NULL DEFAULT 0,
+            attempts INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+    ''')
+    try:
+        cursor.execute("ALTER TABLE otp_codes ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+    except Exception:
+        pass
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS auth_rate_limits (
+            rate_key TEXT PRIMARY KEY,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            window_start REAL NOT NULL DEFAULT 0,
+            locked_until REAL NOT NULL DEFAULT 0
         )
     ''')
 
@@ -77,20 +97,19 @@ def init_db():
         )
     ''')
 
-    # Seed or reset default users (Admin, Analyst, Viewer) for test isolation and consistency
-    from werkzeug.security import generate_password_hash
-    default_users = [
-        ('admin', generate_password_hash('AdminSecret123!'), 'Administrator'),
-        ('analyst', generate_password_hash('AnalystPass123!'), 'Analyst'),
-        ('viewer', generate_password_hash('ViewerPass123!'), 'Viewer')
-    ]
-    for uname, phash, urole in default_users:
-        cursor.execute('SELECT id FROM users WHERE username = ?', (uname,))
-        row = cursor.fetchone()
-        if row:
-            cursor.execute('UPDATE users SET password_hash = ?, role = ? WHERE username = ?', (phash, urole, uname))
-        else:
-            cursor.execute('INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)', (uname, phash, urole))
+    # Seed initial bootstrap accounts ONLY when the users table is completely empty (ST-BB-002).
+    # Never overwrite existing users' passwords or roles on restart.
+    cursor.execute('SELECT COUNT(*) FROM users')
+    if cursor.fetchone()[0] == 0:
+        import secrets as _secrets
+        from werkzeug.security import generate_password_hash
+        bootstrap_admin_pw = os.environ.get('ADMIN_INITIAL_PASSWORD') or _secrets.token_urlsafe(16)
+        if not os.environ.get('ADMIN_INITIAL_PASSWORD'):
+            print(f"[ShadowTrace Bootstrap] Initial admin account created — username: admin | temporary password: {bootstrap_admin_pw}")
+        cursor.execute(
+            'INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)',
+            ('admin', generate_password_hash(bootstrap_admin_pw), 'Admin')
+        )
 
     # 2. Investigations table (Member 1)
     cursor.execute('''

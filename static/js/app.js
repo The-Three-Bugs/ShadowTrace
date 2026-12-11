@@ -11,28 +11,79 @@ const state = {
   charts: {}
 };
 
+/* ===================== CSRF FETCH GUARD (ST-BB-006) ===================== */
+window.__csrfToken = (document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '').trim();
+window.setCsrfToken = (tok) => {
+  if (tok && typeof tok === 'string') {
+    window.__csrfToken = tok.trim();
+    const m = document.querySelector('meta[name="csrf-token"]');
+    if (m) m.setAttribute('content', window.__csrfToken);
+  }
+};
+(function installCsrfInterceptor() {
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = function(input, init = {}) {
+    const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+    const method = (init.method || (input && input.method) || 'GET').toUpperCase();
+    const isSameOriginApi = url.startsWith('/api/') || url.startsWith(window.location.origin + '/api/');
+    if (isSameOriginApi && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+      if (window.__csrfToken && !headers.has('X-CSRF-Token')) {
+        headers.set('X-CSRF-Token', window.__csrfToken);
+      }
+      init = { ...init, headers };
+    }
+    return nativeFetch(input, init);
+  };
+})();
+
 /* ===================== UTILITIES ===================== */
 const $ = (id) => document.getElementById(id);
 
 function toast(type, title, msg) {
   const stack = $('toastStack');
+  if (!stack) return;
   const el = document.createElement('div');
-  el.className = `toast ${type}`;
-  const icon = type === 'success' ? 'check-circle-2' : type === 'error' ? 'alert-octagon' : 'info';
+  const safeType = ['success', 'error', 'info', 'warning'].includes(type) ? type : 'info';
+  el.className = `toast ${safeType}`;
+  const icon = safeType === 'success' ? 'check-circle-2' : safeType === 'error' ? 'alert-octagon' : 'info';
   el.innerHTML = `
     <i data-lucide="${icon}" class="toast-icon"></i>
     <div class="toast-body">
-      <div class="toast-title">${title}</div>
-      <div class="toast-msg">${msg}</div>
+      <div class="toast-title">${escapeHtml(title)}</div>
+      <div class="toast-msg">${escapeHtml(msg)}</div>
     </div>`;
   stack.appendChild(el);
-  lucide.createIcons();
+  if (window.lucide) lucide.createIcons();
   setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 350); }, 4200);
 }
 
-function setLoader(active) {
-  $('loaderOverlay').classList.toggle('active', active);
+function setLoader(active, label) {
+  const ov = $('loaderOverlay');
+  if (!ov) return;
+  const lbl = ov.querySelector('.loader-label');
+  if (lbl && label) lbl.textContent = label;
+  ov.classList.toggle('active', active);
 }
+
+function setBtnLoading(btn, isLoading, loadingText = '') {
+  if (!btn) return;
+  if (isLoading) {
+    if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
+    btn.disabled = true;
+    btn.classList.add('st-btn-loading');
+    btn.innerHTML = `<span class="st-spinner"></span>${loadingText ? `<span>${loadingText}</span>` : ''}`;
+  } else {
+    btn.disabled = false;
+    btn.classList.remove('st-btn-loading');
+    if (btn.dataset.origHtml !== undefined) {
+      btn.innerHTML = btn.dataset.origHtml;
+      delete btn.dataset.origHtml;
+      if (window.lucide) lucide.createIcons();
+    }
+  }
+}
+window.setBtnLoading = setBtnLoading;
 
 function setPipeline(step, note) {
   document.querySelectorAll('.pipe-step').forEach((el) => {
@@ -304,16 +355,19 @@ async function loadInvestigationDetails(id) {
       if (inv.evidence_files.length === 0) {
         evTbody.innerHTML = `<tr class="empty-row"><td colspan="6">No evidence uploaded to this investigation yet.</td></tr>`;
       } else {
-        evTbody.innerHTML = inv.evidence_files.map(ev => `
+        evTbody.innerHTML = inv.evidence_files.map(ev => {
+          const safeHash = escapeHtml(ev.sha256_hash || '');
+          const shortHash = safeHash ? `${safeHash.substring(0, 16)}...` : '—';
+          return `
           <tr>
-            <td>#${ev.id}</td>
+            <td>#${parseInt(ev.id, 10) || 0}</td>
             <td><strong>${escapeHtml(ev.original_filename)}</strong></td>
-            <td>${(ev.file_size / 1024).toFixed(1)} KB</td>
-            <td><code style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #22d3ee;" title="${ev.sha256_hash}">${ev.sha256_hash.substring(0, 16)}...</code></td>
-            <td style="font-size: 12px; color: #8a99ad;">${ev.upload_timestamp}</td>
+            <td>${((Number(ev.file_size) || 0) / 1024).toFixed(1)} KB</td>
+            <td><code style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #22d3ee;" title="${safeHash}">${shortHash}</code></td>
+            <td style="font-size: 12px; color: #8a99ad;">${escapeHtml(ev.upload_timestamp || '—')}</td>
             <td><span class="status-pill status-${ev.integrity_status && ev.integrity_status.includes('Verified') ? 'success' : 'danger'}">${escapeHtml(ev.integrity_status || 'Unknown')}</span></td>
-          </tr>
-        `).join('');
+          </tr>`;
+        }).join('');
       }
       
       $('invListCard').style.display = 'none';
@@ -637,11 +691,11 @@ async function loadStats() {
     } else {
       tbody.innerHTML = rows.map((r) => `
         <tr>
-          <td class="mono">${r.timestamp || '—'}</td>
-          <td class="mono">${r.source_ip || '—'}</td>
-          <td>${r.event_type || '—'}</td>
+          <td class="mono">${escapeHtml(r.timestamp || '—')}</td>
+          <td class="mono">${escapeHtml(r.source_ip || '—')}</td>
+          <td>${escapeHtml(r.event_type || '—')}</td>
           <td>${sevBadge(r.severity)}</td>
-          <td style="color:var(--txt-2);font-size:12px;">${r.detection_reason || '—'}</td>
+          <td style="color:var(--txt-2);font-size:12px;">${escapeHtml(r.detection_reason || '—')}</td>
         </tr>`).join('');
     }
     lucide.createIcons();
@@ -663,13 +717,13 @@ async function loadLogs() {
     } else {
       tbody.innerHTML = rows.map((r) => `
         <tr>
-          <td class="mono">${r.timestamp || '—'}</td>
-          <td class="mono">${r.source_ip || '—'}</td>
-          <td>${r.username || '—'}</td>
-          <td>${r.event_type || '—'}</td>
-          <td>${r.status || '—'}</td>
+          <td class="mono">${escapeHtml(r.timestamp || '—')}</td>
+          <td class="mono">${escapeHtml(r.source_ip || '—')}</td>
+          <td>${escapeHtml(r.username || '—')}</td>
+          <td>${escapeHtml(r.event_type || '—')}</td>
+          <td>${escapeHtml(r.status || '—')}</td>
           <td>${sevBadge(r.severity)}</td>
-          <td style="color:var(--txt-2);font-size:12px;max-width:280px;">${r.detection_reason || '—'}</td>
+          <td style="color:var(--txt-2);font-size:12px;max-width:280px;">${escapeHtml(r.detection_reason || '—')}</td>
         </tr>`).join('');
     }
 
@@ -1090,19 +1144,23 @@ async function loadThreats() {
       };
       tbody.innerHTML = rows.map((r) => {
         const atk = getAttackType(r.rule_id);
+        const safeId = parseInt(r.id, 10) || 0;
         return `
-        <tr class="clickable-row" onclick="openFindingModal(${r.id})" title="Click to inspect finding details">
-          <td class="mono">#${r.id}</td>
-          <td class="mono">${r.detected_at || '—'}</td>
-          <td class="mono">${r.source_ip || '—'}</td>
-          <td class="mono" style="color:var(--cyan);font-weight:600;">${r.rule_id || '—'}</td>
-          <td><span style="display:inline-block;padding:3px 9px;border-radius:6px;font-size:11px;font-weight:600;color:${atk.color};background:${atk.bg};border:1px solid ${atk.border};white-space:nowrap;">${atk.label}</span></td>
-          <td style="color:var(--txt-0);font-weight:500;">${r.rule_name || r.rule_id}</td>
+        <tr class="clickable-row" data-finding-id="${safeId}" title="Click to inspect finding details">
+          <td class="mono">#${safeId}</td>
+          <td class="mono">${escapeHtml(r.detected_at || '—')}</td>
+          <td class="mono">${escapeHtml(r.source_ip || '—')}</td>
+          <td class="mono" style="color:var(--cyan);font-weight:600;">${escapeHtml(r.rule_id || '—')}</td>
+          <td><span style="display:inline-block;padding:3px 9px;border-radius:6px;font-size:11px;font-weight:600;color:${atk.color};background:${atk.bg};border:1px solid ${atk.border};white-space:nowrap;">${escapeHtml(atk.label)}</span></td>
+          <td style="color:var(--txt-0);font-weight:500;">${escapeHtml(r.rule_name || r.rule_id || '—')}</td>
           <td>${sevBadge(r.severity)}</td>
           <td style="color:var(--txt-2);font-size:12px;line-height:1.4;" class="threat-evidence-cell">${escapeHtml(r.description || '—')}</td>
-          <td><span class="sev Informational" style="color:#a78bfa;">${r.status || 'New'}</span></td>
+          <td><span class="sev Informational" style="color:#a78bfa;">${escapeHtml(r.status || 'New')}</span></td>
         </tr>`;
       }).join('');
+      tbody.querySelectorAll('tr[data-finding-id]').forEach((rowEl) => {
+        rowEl.addEventListener('click', () => openFindingModal(parseInt(rowEl.dataset.findingId, 10)));
+      });
     }
   } catch (e) {
     console.error(e);
@@ -1133,12 +1191,12 @@ async function openFindingModal(id) {
     } else {
       evBody.innerHTML = evs.map((e) => `
         <tr>
-          <td class="mono">#${e.id}</td>
-          <td class="mono">${e.timestamp}</td>
-          <td class="mono">${e.source_ip}</td>
-          <td>${e.username}</td>
-          <td>${e.event_type}</td>
-          <td>${e.status}</td>
+          <td class="mono">#${parseInt(e.id, 10) || 0}</td>
+          <td class="mono">${escapeHtml(e.timestamp || '—')}</td>
+          <td class="mono">${escapeHtml(e.source_ip || '—')}</td>
+          <td>${escapeHtml(e.username || '—')}</td>
+          <td>${escapeHtml(e.event_type || '—')}</td>
+          <td>${escapeHtml(e.status || '—')}</td>
         </tr>`).join('');
     }
 
@@ -1158,8 +1216,8 @@ function renderNotes(notes) {
   }
   list.innerHTML = notes.map((n) => `
     <div class="note-item">
-      <div class="note-date">${n.created_at || 'Just now'}</div>
-      <div>${n.note_text}</div>
+      <div class="note-date">${escapeHtml(n.created_at || 'Just now')}</div>
+      <div>${escapeHtml(n.note_text || '')}</div>
     </div>`).join('');
 }
 
@@ -1232,9 +1290,18 @@ function bindQuickActions() {
   $('qaUpload').addEventListener('click', () => { switchView('analyzer'); setTimeout(() => $('fileInput').click(), 300); });
   $('qaSample').addEventListener('click', runSample);
   $('qaThreats').addEventListener('click', () => switchView('threats'));
-  $('refreshBtn').addEventListener('click', () => {
-    loadStats(); loadLogs(); loadThreats();
-    toast('info', 'Refreshed', 'Dashboard data reloaded.');
+  $('refreshBtn').addEventListener('click', async () => {
+    const btn = $('refreshBtn');
+    const icon = btn.querySelector('svg, i');
+    if (icon) icon.classList.add('st-spin');
+    btn.disabled = true;
+    try {
+      await Promise.all([loadStats(), loadLogs(), loadThreats()]);
+      toast('info', 'Refreshed', 'Dashboard data reloaded.');
+    } finally {
+      if (icon) icon.classList.remove('st-spin');
+      btn.disabled = false;
+    }
   });
 }
 
@@ -1707,40 +1774,47 @@ function initNeumorphicAuth() {
       }
 
       if (alertBox) alertBox.style.display = 'none';
-      setCharacterMood('Glitch', 'working', 'Hashing keyphrase and verifying credentials...');
+      setCharacterMood('Glitch', 'working', 'Verifying credentials...');
+      const submitBtn = $('neuLoginSubmitBtn');
+      setBtnLoading(submitBtn, true, 'Signing in…');
 
       try {
         const { status, data } = await api.login(username, password);
 
         if (status === 200 && data.ok && data.data?.mfa_required) {
+          if (data.data.csrf_token) window.setCsrfToken(data.data.csrf_token);
+          setBtnLoading(submitBtn, false);
           openLoginMfaModal(data.data.methods || { totp: true, email: false });
           return;
         }
         if (status === 200 && data.ok) {
+          if (data.data.csrf_token) window.setCsrfToken(data.data.csrf_token);
+          setBtnLoading(submitBtn, false);
           currentUser = data.data.user;
           updateAuthUI(currentUser);
-          setCharacterMood('Scout', 'success', 'Identity confirmed! SOC console unlocked 🛡️');
-          toast('success', 'Authentication Successful', `Welcome back, ${currentUser.username} (${currentUser.role}).`);
+          reloadAuthenticatedWorkspace();
+          setCharacterMood('Scout', 'success', 'Identity confirmed!');
+          toast('success', 'Signed In', `Welcome back, ${currentUser.username}.`);
 
-          // Animate transition from login into the dashboard with The Three Bugs celebration
           setTimeout(() => {
             animateLoginToDashboardTransition();
-          }, 350);
+          }, 300);
         } else if (status === 429) {
-          // Throttled / Lockout
+          setBtnLoading(submitBtn, false);
           const retryIn = data.error?.retry_after || 60;
           startLockoutCountdown(retryIn);
-          setCharacterMood('Scout', 'lockout', 'BRUTE FORCE DETECTED: Throttle active! 🚨');
+          setCharacterMood('Scout', 'lockout', 'Too many attempts. Locked temporarily.');
         } else {
-          // Generic failure message (SECURITY-1 requirement: never leak username existence)
+          setBtnLoading(submitBtn, false);
           showLoginError(data.error?.message || 'Invalid username or password.');
-          setCharacterMood('Glitch', 'error', 'Access denied. Generic error logged 🛑');
+          setCharacterMood('Glitch', 'error', 'Access denied.');
           if (passwordInput) {
             passwordInput.value = '';
             passwordInput.focus();
           }
         }
       } catch (err) {
+        setBtnLoading(submitBtn, false);
         showLoginError('Connection failed. Server may be unreachable.');
       }
     });
@@ -1848,6 +1922,8 @@ function initNeumorphicAuth() {
         return;
       }
 
+      const pwdBtn = $('changePasswordBtn');
+      setBtnLoading(pwdBtn, true, 'Updating…');
       try {
         const { status, data } = await api.changePassword(curr, newP);
         if (status === 200 && data.ok && data.data?.mfa_required) {
@@ -1855,9 +1931,8 @@ function initNeumorphicAuth() {
           return;
         }
         if (status === 200 && data.ok) {
-          toast('success', 'Password Updated', 'Session invalidated for security. Please log in again.');
+          toast('success', 'Password Updated', 'Please sign in with your new password.');
           changePasswordForm.reset();
-          // SECURITY-1 requires re-authentication after password change
           setTimeout(() => {
             performLogout();
           }, 1200);
@@ -1866,6 +1941,8 @@ function initNeumorphicAuth() {
         }
       } catch (err) {
         toast('error', 'Error', 'Failed to communicate with authentication server.');
+      } finally {
+        setBtnLoading(pwdBtn, false);
       }
     });
   }
@@ -1883,6 +1960,15 @@ async function checkSession() {
   updateAuthUI(null);
 }
 
+function reloadAuthenticatedWorkspace() {
+  loadStats();
+  loadLogs();
+  loadUploadHistory();
+  loadThreats();
+  loadInvestigations();
+  if (typeof window.populateReportRuns === 'function') window.populateReportRuns();
+}
+
 function updateAuthUI(user) {
   const topbarUser = $('topbarUsername');
   const topbarRole = $('topbarUserRole');
@@ -1890,6 +1976,8 @@ function updateAuthUI(user) {
   const settingsRole = $('settingsUserRoleBadge');
   const landingActiveRow = $('landingActiveUserRow');
   const landingActiveUser = $('landingActiveUsername');
+  const toggleMfaBtn = $('toggleMfaBtn');
+  const toggleMfaLabel = $('toggleMfaLabel');
 
   if (user) {
     if (topbarUser) topbarUser.textContent = user.username;
@@ -1898,6 +1986,12 @@ function updateAuthUI(user) {
     if (settingsRole) settingsRole.textContent = user.role;
     if (landingActiveRow) landingActiveRow.style.display = 'block';
     if (landingActiveUser) landingActiveUser.textContent = `${user.username} (${user.role})`;
+    if (toggleMfaBtn) {
+      const enabled = !!user.mfa_enabled;
+      toggleMfaBtn.dataset.mfaEnabled = enabled ? '1' : '0';
+      toggleMfaBtn.classList.toggle('primary', enabled);
+      if (toggleMfaLabel) toggleMfaLabel.textContent = enabled ? 'Disable MFA' : 'Enable MFA';
+    }
   } else {
     if (topbarUser) topbarUser.textContent = 'Guest';
     if (topbarRole) topbarRole.textContent = 'Unauthenticated';
@@ -1943,6 +2037,7 @@ function applyRbacUi(user) {
 async function loadRbacUsers() {
   const tbody = $('rbacUsersBody');
   if (!tbody) return;
+  tbody.innerHTML = '<tr class="empty-row"><td colspan="4"><span class="st-inline-loader"><span class="st-spinner cyan"></span> Loading users…</span></td></tr>';
   try {
     const res = await fetch('/api/users');
     if (!res.ok) {
@@ -1955,32 +2050,51 @@ async function loadRbacUsers() {
       tbody.innerHTML = '<tr class="empty-row"><td colspan="4">No users found.</td></tr>';
       return;
     }
+    const usersById = new Map(users.map((u) => [u.id, u]));
     tbody.innerHTML = users.map((u) => {
       const isSelf = currentActiveUser && currentActiveUser.id === u.id;
+      const safeId = parseInt(u.id, 10) || 0;
       return `
         <tr>
-          <td class="mono">#${u.id}</td>
+          <td class="mono">#${safeId}</td>
           <td style="font-weight:600;color:var(--txt-0);">
             ${escapeHtml(u.username)} ${isSelf ? '<span style="font-size:10px;color:var(--cyan);margin-left:4px;">(You)</span>' : ''}
             ${u.email ? `<div style="font-size:11px;color:var(--txt-2);font-weight:400;">${escapeHtml(u.email)}</div>` : '<div style="font-size:11px;color:var(--txt-3);font-weight:400;">No email</div>'}
           </td>
           <td>
-            <select class="select" style="padding:4px 8px;font-size:12px;" ${isSelf ? 'disabled title="Cannot change your own active role"' : ''} onchange="updateSocUserRole(${u.id}, this.value)">
+            <select class="select rbac-role-select" data-user-id="${safeId}" style="padding:4px 8px;font-size:12px;" ${isSelf ? 'disabled title="Cannot change your own active role"' : ''}>
               <option value="Admin" ${u.role === 'Admin' || u.role === 'Administrator' ? 'selected' : ''}>Admin</option>
               <option value="Analyst" ${u.role === 'Analyst' ? 'selected' : ''}>Analyst</option>
               <option value="Viewer" ${u.role === 'Viewer' ? 'selected' : ''}>Viewer</option>
             </select>
           </td>
           <td style="text-align:right;white-space:nowrap;">
-            <button class="btn ghost" style="padding:4px 10px;font-size:11.5px;color:var(--cyan);border-color:rgba(34,211,238,0.3);margin-right:6px;" onclick="openEditSocUserModal(${u.id}, '${escapeHtml(u.username)}', '${escapeHtml(u.email || '')}', '${escapeHtml(u.role)}', ${isSelf})">
+            <button type="button" class="btn ghost rbac-edit-btn" data-user-id="${safeId}" style="padding:4px 10px;font-size:11.5px;color:var(--cyan);border-color:rgba(34,211,238,0.3);margin-right:6px;">
               <i data-lucide="pencil" style="width:13px;height:13px;"></i> Edit
             </button>
-            <button class="btn ghost" style="padding:4px 10px;font-size:11.5px;color:#fb7185;border-color:rgba(244,63,94,0.3);" ${isSelf ? 'disabled title="Cannot delete your own account"' : ''} onclick="deleteSocUser(${u.id}, '${escapeHtml(u.username)}')">
+            <button type="button" class="btn ghost rbac-delete-btn" data-user-id="${safeId}" style="padding:4px 10px;font-size:11.5px;color:#fb7185;border-color:rgba(244,63,94,0.3);" ${isSelf ? 'disabled title="Cannot delete your own account"' : ''}>
               <i data-lucide="trash-2" style="width:13px;height:13px;"></i> Delete
             </button>
           </td>
         </tr>`;
     }).join('');
+    tbody.querySelectorAll('.rbac-role-select').forEach((sel) => {
+      sel.addEventListener('change', () => updateSocUserRole(parseInt(sel.dataset.userId, 10), sel.value));
+    });
+    tbody.querySelectorAll('.rbac-edit-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const u = usersById.get(parseInt(btn.dataset.userId, 10));
+        if (!u) return;
+        const isSelf = !!(currentActiveUser && currentActiveUser.id === u.id);
+        openEditSocUserModal(u.id, u.username, u.email || '', u.role, isSelf);
+      });
+    });
+    tbody.querySelectorAll('.rbac-delete-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const u = usersById.get(parseInt(btn.dataset.userId, 10));
+        if (u) deleteSocUser(u.id, u.username);
+      });
+    });
     if (window.lucide) lucide.createIcons();
   } catch (e) {
     console.error('Failed to load RBAC users:', e);
@@ -2023,25 +2137,33 @@ function openEditSocUserModal(userId, username, email, role, isSelf) {
 
   overlay.querySelector('#editSocCancelBtn').addEventListener('click', () => overlay.remove());
   overlay.querySelector('#editSocSaveBtn').addEventListener('click', async () => {
+    const saveBtn = overlay.querySelector('#editSocSaveBtn');
     const newUsername = overlay.querySelector('#editSocUsername').value.trim();
     const newEmail = overlay.querySelector('#editSocEmail').value.trim();
     const newRole = overlay.querySelector('#editSocRole').value;
-    const res = await fetch(`/api/users/${userId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: newUsername, email: newEmail, role: newRole })
-    });
-    const json = await res.json();
-    if (res.ok && json.ok) {
-      toast('success', 'User Updated', `Saved changes for ${json.data.username}.`);
-      if (isSelf && currentUser) {
-        currentUser.username = json.data.username;
-        updateAuthUI(currentUser);
+    setBtnLoading(saveBtn, true, 'Saving…');
+    try {
+      const res = await fetch(`/api/users/${userId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: newUsername, email: newEmail, role: newRole })
+      });
+      const json = await res.json();
+      if (res.ok && json.ok) {
+        toast('success', 'User Updated', `Saved changes for ${json.data.username}.`);
+        if (isSelf && currentUser) {
+          currentUser.username = json.data.username;
+          updateAuthUI(currentUser);
+        }
+        overlay.remove();
+        loadRbacUsers();
+      } else {
+        setBtnLoading(saveBtn, false);
+        toast('error', 'Update Failed', json.error?.message || 'Could not update user.');
       }
-      overlay.remove();
-      loadRbacUsers();
-    } else {
-      toast('error', 'Update Failed', json.error?.message || 'Could not update user.');
+    } catch (e) {
+      setBtnLoading(saveBtn, false);
+      toast('error', 'Error', 'Failed to communicate with server.');
     }
   });
 }
@@ -2157,6 +2279,8 @@ document.addEventListener('DOMContentLoaded', () => {
         toast('error', 'Validation Error', 'Username must be at least 3 characters.');
         return;
       }
+      const btn = $('changeUsernameBtn');
+      setBtnLoading(btn, true, 'Updating…');
       try {
         const res = await fetch('/api/auth/change-username', {
           method: 'POST',
@@ -2174,6 +2298,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       } catch (err) {
         toast('error', 'Error', 'Failed to communicate with server.');
+      } finally {
+        setBtnLoading(btn, false);
       }
     });
   }
@@ -2186,6 +2312,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const email = $('newSocEmail') ? $('newSocEmail').value.trim() : '';
       const password = $('newSocPassword').value;
       const role = $('newSocRole').value;
+      const btn = $('createSocUserBtn');
+      setBtnLoading(btn, true, 'Adding…');
       try {
         const res = await fetch('/api/users', {
           method: 'POST',
@@ -2202,6 +2330,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       } catch (err) {
         toast('error', 'Error', 'Failed to communicate with server.');
+      } finally {
+        setBtnLoading(btn, false);
       }
     });
   }
@@ -2211,138 +2341,237 @@ document.addEventListener('DOMContentLoaded', () => {
   bindQuickActions();
   bindTilt();
   bindInvestigations();
-  loadStats();
-  loadLogs();
-  loadUploadHistory();
-  loadThreats();
-  loadInvestigations();
-  // Toggle MFA (Enable / Disable)
+
+  // Password re-authentication prompt for sensitive MFA actions (ST-BB-008)
+  function promptPasswordReauth(title, subtitle) {
+    return new Promise((resolve) => {
+      const existing = document.getElementById('reauthPwdOverlay');
+      if (existing) existing.remove();
+      const ov = document.createElement('div');
+      ov.id = 'reauthPwdOverlay';
+      ov.className = 'st-overlay-anim';
+      ov.style.cssText = 'position:fixed;inset:0;z-index:999999;background:rgba(4,7,15,0.84);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;';
+      ov.innerHTML = `
+        <div class="st-modal-card" style="width:100%;max-width:380px;background:linear-gradient(160deg,rgba(18,24,42,0.98),rgba(9,13,24,0.98));border:1px solid rgba(34,211,238,0.35);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,0.8);">
+          <h3 style="margin:0 0 6px;color:#fff;font-size:16px;font-weight:700;">${escapeHtml(title)}</h3>
+          <p style="margin:0 0 14px;font-size:12.5px;color:var(--txt-2);">${escapeHtml(subtitle)}</p>
+          <input type="password" id="reauthPwdInput" class="st-clean-input" placeholder="Enter current password" style="margin-bottom:16px;" />
+          <div style="display:flex;gap:10px;justify-content:flex-end;">
+            <button type="button" class="btn ghost" id="reauthCancelBtn">Cancel</button>
+            <button type="button" class="btn primary" id="reauthConfirmBtn">Confirm</button>
+          </div>
+        </div>`;
+      document.body.appendChild(ov);
+      const inp = ov.querySelector('#reauthPwdInput');
+      inp.focus();
+      const finish = (val) => { ov.remove(); resolve(val); };
+      ov.querySelector('#reauthCancelBtn').addEventListener('click', () => finish(null));
+      ov.querySelector('#reauthConfirmBtn').addEventListener('click', () => finish(inp.value));
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); finish(inp.value); } });
+    });
+  }
+
+  // Toggle MFA (Enable / Disable with password re-authentication on disable)
   const toggleMfaBtn = $('toggleMfaBtn');
   if (toggleMfaBtn) {
-    let mfaState = false;
     toggleMfaBtn.addEventListener('click', async () => {
-      mfaState = !mfaState;
-      const res = await fetch('/api/auth/mfa/toggle', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: mfaState })
-      });
-      const json = await res.json();
-      if (res.ok && json.ok) {
-        $('toggleMfaLabel').textContent = json.data.mfa_enabled ? 'Disable MFA' : 'Enable MFA';
-        toggleMfaBtn.classList.toggle('primary', json.data.mfa_enabled);
-        toast('success', 'MFA Updated', json.data.mfa_enabled ? 'MFA is now enabled for login.' : 'MFA disabled; normal login restored.');
-      } else {
-        mfaState = !mfaState;
-        toast('error', 'MFA Error', json.error?.message || 'Could not toggle MFA.');
+      const currentlyEnabled = toggleMfaBtn.dataset.mfaEnabled === '1';
+      const targetEnabled = !currentlyEnabled;
+      let currentPassword = '';
+      if (!targetEnabled) {
+        const entered = await promptPasswordReauth('Confirm Password', 'Enter your password to disable Two-Factor Authentication.');
+        if (!entered) return;
+        currentPassword = entered;
+      }
+      setBtnLoading(toggleMfaBtn, true, 'Updating…');
+      try {
+        const res = await fetch('/api/auth/mfa/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: targetEnabled, current_password: currentPassword })
+        });
+        const json = await res.json();
+        setBtnLoading(toggleMfaBtn, false);
+        if (res.ok && json.ok) {
+          const isNowOn = !!json.data.mfa_enabled;
+          toggleMfaBtn.dataset.mfaEnabled = isNowOn ? '1' : '0';
+          if (currentUser) currentUser.mfa_enabled = isNowOn;
+          const lbl = $('toggleMfaLabel');
+          if (lbl) lbl.textContent = isNowOn ? 'Disable MFA' : 'Enable MFA';
+          toggleMfaBtn.classList.toggle('primary', isNowOn);
+          toast('success', 'MFA Updated', isNowOn ? 'MFA enabled.' : 'MFA disabled.');
+        } else {
+          toast('error', 'MFA Error', json.error?.message || 'Could not toggle MFA.');
+        }
+      } catch (e) {
+        setBtnLoading(toggleMfaBtn, false);
+        toast('error', 'Error', 'Failed to communicate with server.');
       }
     });
   }
 
-  // Login MFA Verification Modal (supports choosing Google Auth or Email OTP)
+  // Login MFA Verification Modal (supports Google Auth & Email OTP)
   window.openLoginMfaModal = function(methods) {
     const existing = document.getElementById('loginMfaOverlay');
     if (existing) existing.remove();
     const hasTotp = !!methods.totp;
     const hasEmail = !!methods.email;
+    const maskedEmail = methods.masked_email || '';
     let selectedMethod = hasTotp ? 'totp' : 'email';
 
     const mfaOverlay = document.createElement('div');
     mfaOverlay.id = 'loginMfaOverlay';
-    mfaOverlay.style.cssText = 'position:fixed;inset:0;z-index:999999;background:rgba(4,7,15,0.85);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;';
+    mfaOverlay.className = 'st-overlay-anim';
+    mfaOverlay.style.cssText = 'position:fixed;inset:0;z-index:999999;background:rgba(4,7,15,0.84);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;';
     mfaOverlay.innerHTML = `
-      <div style="width:100%;max-width:410px;background:linear-gradient(160deg,rgba(18,24,42,0.98),rgba(9,13,24,0.98));border:1px solid rgba(34,211,238,0.45);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,0.8);">
-        <h3 style="margin:0 0 6px;color:#fff;font-size:17px;">Two-Factor Authentication</h3>
-        <p style="margin:0 0 14px;font-size:12.5px;color:var(--txt-2);">Choose your preferred verification method:</p>
-        <div style="display:flex;gap:8px;margin-bottom:14px;">
-          ${hasTotp ? '<button type="button" class="btn primary mfa-method-btn" data-method="totp" style="flex:1;font-size:12px;">Google Auth</button>' : ''}
-          ${hasEmail ? '<button type="button" class="btn ' + (hasTotp ? 'ghost' : 'primary') + ' mfa-method-btn" data-method="email" style="flex:1;font-size:12px;">Email OTP</button>' : ''}
+      <div class="st-modal-card" style="width:100%;max-width:400px;background:linear-gradient(160deg,rgba(18,24,42,0.98),rgba(9,13,24,0.98));border:1px solid rgba(34,211,238,0.35);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,0.8);">
+        <h3 style="margin:0 0 14px;color:#fff;font-size:17px;font-weight:700;">Two-Factor Verification</h3>
+        ${(hasTotp && hasEmail) ? `
+          <div style="display:flex;gap:8px;margin-bottom:14px;">
+            <button type="button" class="btn st-method-btn selected mfa-method-btn" data-method="totp">Google Auth</button>
+            <button type="button" class="btn st-method-btn mfa-method-btn" data-method="email">Email OTP</button>
+          </div>
+        ` : ''}
+        <div id="mfaEmailSendRow" style="display:${selectedMethod === 'email' ? 'block' : 'none'};margin-bottom:12px;">
+          <button type="button" class="btn secondary" id="mfaSendEmailBtn" style="width:100%;justify-content:center;font-size:12.5px;">Send OTP${maskedEmail ? ` (${maskedEmail})` : ''}</button>
         </div>
-        <div id="mfaEmailSendRow" style="display:${selectedMethod === 'email' ? 'flex' : 'none'};justify-content:space-between;align-items:center;margin-bottom:12px;">
-          <span style="font-size:12px;color:var(--txt-2);">Send 6-digit code to your email</span>
-          <button type="button" class="btn secondary" id="mfaSendEmailBtn" style="font-size:11.5px;padding:5px 10px;">Send OTP</button>
-        </div>
-        <input type="text" id="loginMfaCodeInput" autocomplete="off" class="neu-input" placeholder="Enter 6-digit code" maxlength="6" style="width:100%;background:rgba(15,23,42,0.8);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px;color:#fff;" />
-        <div id="loginMfaError" style="display:none;font-size:12px;color:#fb7185;background:rgba(244,63,94,0.12);border:1px solid rgba(244,63,94,0.35);border-radius:8px;padding:8px 12px;margin-bottom:14px;"></div>
+        <div id="loginMfaStatus" class="st-status-pill"></div>
+        <input type="text" id="loginMfaCodeInput" autocomplete="off" class="st-clean-input" placeholder="6-digit code" maxlength="6" style="margin-bottom:16px;letter-spacing:2px;" />
         <div style="display:flex;gap:10px;justify-content:flex-end;">
           <button type="button" class="btn ghost" id="loginMfaCancelBtn">Cancel</button>
-          <button type="button" class="btn primary" id="loginMfaVerifyBtn">Verify &amp; Login</button>
+          <button type="button" class="btn primary" id="loginMfaVerifyBtn">Verify</button>
         </div>
       </div>
     `;
     document.body.appendChild(mfaOverlay);
 
+    const statusEl = mfaOverlay.querySelector('#loginMfaStatus');
+    const codeInput = mfaOverlay.querySelector('#loginMfaCodeInput');
+    const setMfaStatus = (msg, ok) => {
+      statusEl.className = `st-status-pill ${ok ? 'ok' : 'err'}`;
+      statusEl.textContent = msg;
+    };
+
     mfaOverlay.querySelectorAll('.mfa-method-btn').forEach((b) => {
       b.addEventListener('click', () => {
         selectedMethod = b.dataset.method;
-        mfaOverlay.querySelectorAll('.mfa-method-btn').forEach(x => { x.classList.remove('primary'); x.classList.add('ghost'); });
-        b.classList.add('primary'); b.classList.remove('ghost');
-        mfaOverlay.querySelector('#mfaEmailSendRow').style.display = selectedMethod === 'email' ? 'flex' : 'none';
+        mfaOverlay.querySelectorAll('.mfa-method-btn').forEach((x) => x.classList.remove('selected'));
+        b.classList.add('selected');
+        mfaOverlay.querySelector('#mfaEmailSendRow').style.display = selectedMethod === 'email' ? 'block' : 'none';
+        statusEl.className = 'st-status-pill';
+        codeInput.value = '';
+        codeInput.focus();
       });
     });
 
     const sendBtn = mfaOverlay.querySelector('#mfaSendEmailBtn');
     if (sendBtn) {
       sendBtn.addEventListener('click', async () => {
-        const res = await fetch('/api/auth/login/send-otp', { method: 'POST' });
-        const json = await res.json();
-        if (res.ok && json.ok) toast('success', 'OTP Sent', json.data.message);
-        else toast('error', 'OTP Error', json.error?.message || 'Failed to send OTP.');
+        setBtnLoading(sendBtn, true, 'Sending OTP…');
+        try {
+          const res = await fetch('/api/auth/login/send-otp', { method: 'POST' });
+          const json = await res.json();
+          setBtnLoading(sendBtn, false);
+          if (res.ok && json.ok) {
+            sendBtn.textContent = 'Resend OTP';
+            setMfaStatus(json.data.message || 'OTP sent — check inbox/spam.', true);
+            codeInput.focus();
+          } else {
+            setMfaStatus(json.error?.message || 'Failed to send OTP.', false);
+          }
+        } catch (e) {
+          setBtnLoading(sendBtn, false);
+          setMfaStatus('Network error while sending OTP.', false);
+        }
       });
     }
 
     mfaOverlay.querySelector('#loginMfaCancelBtn').addEventListener('click', () => mfaOverlay.remove());
-    mfaOverlay.querySelector('#loginMfaVerifyBtn').addEventListener('click', async () => {
-      const code = mfaOverlay.querySelector('#loginMfaCodeInput').value.trim();
-      const res = await fetch('/api/auth/login/mfa', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code, method: selectedMethod })
-      });
-      const json = await res.json();
-      if (res.ok && json.ok) {
-        mfaOverlay.remove();
-        currentUser = json.data.user;
-        updateAuthUI(currentUser);
-        toast('success', 'Authentication Successful', `Welcome back, ${currentUser.username} (${currentUser.role}).`);
-        animateLoginToDashboardTransition(() => {
-          const loginOv = $('neuLoginOverlay');
-          if (loginOv) loginOv.classList.add('hidden');
+
+    const verifyMfaLogin = async () => {
+      const code = codeInput.value.trim();
+      if (!code) {
+        setMfaStatus('Enter the 6-digit verification code.', false);
+        return;
+      }
+      const verifyBtn = mfaOverlay.querySelector('#loginMfaVerifyBtn');
+      setBtnLoading(verifyBtn, true, 'Verifying…');
+      try {
+        const res = await fetch('/api/auth/login/mfa', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code, method: selectedMethod })
         });
-      } else {
-        const errEl = mfaOverlay.querySelector('#loginMfaError');
-        if (errEl) {
-          errEl.style.display = 'block';
-          errEl.textContent = json.error?.message || 'Wrong or expired 6-digit code. Please try again.';
+        const json = await res.json();
+        if (res.ok && json.ok) {
+          if (json.data?.csrf_token) window.setCsrfToken(json.data.csrf_token);
+          mfaOverlay.remove();
+          currentUser = json.data.user;
+          updateAuthUI(currentUser);
+          reloadAuthenticatedWorkspace();
+          toast('success', 'Signed In', `Welcome back, ${currentUser.username}.`);
+          animateLoginToDashboardTransition(() => {
+            const loginOv = $('neuLoginOverlay');
+            if (loginOv) loginOv.classList.add('hidden');
+          });
+        } else {
+          setBtnLoading(verifyBtn, false);
+          setMfaStatus(json.error?.message || 'Invalid or expired code.', false);
         }
-        toast('error', 'Invalid Code', json.error?.message || 'Wrong or expired verification code.');
+      } catch (e) {
+        setBtnLoading(verifyBtn, false);
+        setMfaStatus('Network error while verifying code.', false);
+      }
+    };
+
+    mfaOverlay.querySelector('#loginMfaVerifyBtn').addEventListener('click', verifyMfaLogin);
+    codeInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        verifyMfaLogin();
       }
     });
   };
 
-  // Google Authenticator MFA Setup
+  // Google Authenticator MFA Setup (supports password re-auth when rotating existing secret)
   const setupMfaBtn = $('setupMfaBtn');
   const verifyMfaBtn = $('verifyMfaBtn');
   if (setupMfaBtn) {
     setupMfaBtn.addEventListener('click', async () => {
-      try {
-        const res = await fetch('/api/auth/mfa/setup', { method: 'POST' });
-        const json = await res.json();
-        if (res.ok && json.ok) {
-          $('mfaSecretText').textContent = json.data.secret;
-          $('mfaSetupBox').style.display = 'block';
-          toast('info', 'MFA Secret Generated', 'Add this secret key in Google Authenticator and verify.');
-        } else {
-          toast('error', 'MFA Error', json.error?.message || 'Could not start MFA setup.');
+      const requestSetup = async (currentPassword = '') => {
+        setBtnLoading(setupMfaBtn, true, 'Generating…');
+        try {
+          const res = await fetch('/api/auth/mfa/setup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ current_password: currentPassword })
+          });
+          const json = await res.json();
+          setBtnLoading(setupMfaBtn, false);
+          if (res.status === 403 && json.error?.code === 'REAUTH_REQUIRED' && !currentPassword) {
+            const pwd = await promptPasswordReauth('Reconfigure Google Auth', 'Enter your current password to generate a new secret key.');
+            if (pwd) return requestSetup(pwd);
+            return;
+          }
+          if (res.ok && json.ok) {
+            $('mfaSecretText').textContent = json.data.secret;
+            $('mfaSetupBox').style.display = 'block';
+            toast('info', 'Key Ready', 'Add this key in Google Authenticator and verify.');
+          } else {
+            toast('error', 'MFA Error', json.error?.message || 'Could not start MFA setup.');
+          }
+        } catch (e) {
+          setBtnLoading(setupMfaBtn, false);
+          toast('error', 'Error', 'Failed to communicate with server.');
         }
-      } catch (e) {
-        toast('error', 'Error', 'Failed to communicate with server.');
-      }
+      };
+      requestSetup();
     });
   }
   if (verifyMfaBtn) {
     verifyMfaBtn.addEventListener('click', async () => {
       const code = $('mfaVerifyCodeInput').value.trim();
+      setBtnLoading(verifyMfaBtn, true, 'Verifying…');
       try {
         const res = await fetch('/api/auth/mfa/verify', {
           method: 'POST',
@@ -2352,12 +2581,22 @@ document.addEventListener('DOMContentLoaded', () => {
         const json = await res.json();
         if (res.ok && json.ok) {
           $('mfaSetupBox').style.display = 'none';
-          toast('success', 'Google Auth Enabled', 'MFA is now active on your account.');
+          if (currentUser) currentUser.mfa_enabled = true;
+          const tBtn = $('toggleMfaBtn');
+          if (tBtn) {
+            tBtn.dataset.mfaEnabled = '1';
+            tBtn.classList.add('primary');
+            const lbl = $('toggleMfaLabel');
+            if (lbl) lbl.textContent = 'Disable MFA';
+          }
+          toast('success', 'Google Auth Connected', 'MFA is now active.');
         } else {
           toast('error', 'Verification Failed', json.error?.message || 'Invalid 6-digit code.');
         }
       } catch (e) {
         toast('error', 'Error', 'Failed to verify MFA code.');
+      } finally {
+        setBtnLoading(verifyMfaBtn, false);
       }
     });
   }
@@ -2373,59 +2612,52 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const overlay = document.createElement('div');
     overlay.id = 'forgotPwdOverlay';
+    overlay.className = 'st-overlay-anim';
     overlay.style.cssText = 'position:fixed;inset:0;z-index:999999;background:rgba(4,7,15,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;';
     overlay.innerHTML = `
-      <div style="width:100%;max-width:460px;background:linear-gradient(160deg,rgba(18,24,42,0.98),rgba(9,13,24,0.98));border:1px solid rgba(34,211,238,0.4);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,0.8);">
-        <h3 style="margin:0 0 6px;color:#fff;font-size:17px;">Reset Password</h3>
-        <p style="margin:0 0 14px;font-size:12.5px;color:var(--txt-2);">Search your SOC username, verify via Email OTP or Google Authenticator, then set a new password.</p>
+      <div class="st-modal-card" style="width:100%;max-width:430px;background:linear-gradient(160deg,rgba(18,24,42,0.98),rgba(9,13,24,0.98));border:1px solid rgba(34,211,238,0.35);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,0.8);">
+        <h3 style="margin:0 0 16px;color:#fff;font-size:17px;font-weight:700;">Reset Password</h3>
 
-        <!-- Step 1: Search Username -->
         <div style="margin-bottom:12px;">
-          <label class="modal-label">1. Enter Username</label>
+          <label class="modal-label">Username</label>
           <div style="display:flex;gap:8px;">
-            <input type="text" id="fpUsername" autocomplete="off" class="neu-input" placeholder="Enter username" style="flex:1;background:rgba(15,23,42,0.8);border:1px solid var(--border);border-radius:8px;padding:8px 12px;color:#fff;" />
+            <input type="text" id="fpUsername" autocomplete="off" class="st-clean-input" placeholder="Enter username" style="flex:1;" />
             <button type="button" class="btn secondary" id="fpSearchBtn">Search</button>
           </div>
         </div>
 
-        <div id="fpStatusMsg" style="font-size:12px;padding:8px 12px;border-radius:8px;margin-bottom:12px;display:none;"></div>
+        <div id="fpStatusMsg" class="st-status-pill"></div>
 
-        <!-- Step 2: Verification Method Selection & Code Entry -->
-        <div id="fpRecoveryBox" style="display:none;">
+        <div id="fpRecoveryBox" class="st-reveal" style="display:none;">
           <div id="fpMethodSection" style="margin-bottom:12px;">
-            <label class="modal-label">2. Choose Verification Method</label>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="btn secondary" id="fpOptEmailBtn" style="flex:1;display:none;font-size:12px;justify-content:center;">Email OTP</button>
-              <button type="button" class="btn secondary" id="fpOptTotpBtn" style="flex:1;display:none;font-size:12px;justify-content:center;">Google Auth</button>
+            <label class="modal-label">Verification Method</label>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="btn st-method-btn" id="fpOptEmailBtn" style="display:none;">Email OTP</button>
+              <button type="button" class="btn st-method-btn" id="fpOptTotpBtn" style="display:none;">Google Auth</button>
             </div>
           </div>
 
-          <div id="fpEmailSendRow" style="display:none;margin-bottom:10px;">
-            <button type="button" class="btn secondary" id="fpSendOtpBtn" style="width:100%;justify-content:center;font-size:12.5px;border-color:rgba(34,211,238,0.45);color:#22d3ee;">Send 6-Digit OTP to Email</button>
+          <div id="fpEmailSendRow" style="display:none;margin-bottom:12px;">
+            <button type="button" class="btn secondary" id="fpSendOtpBtn" style="width:100%;justify-content:center;font-size:12.5px;border-color:rgba(34,211,238,0.45);color:#22d3ee;">Send OTP</button>
           </div>
 
           <label class="modal-label" id="fpCodeLabel">Verification Code</label>
           <div style="display:flex;gap:8px;margin-bottom:14px;">
-            <input type="text" id="fpCode" autocomplete="off" class="neu-input" placeholder="Enter 6-digit code" maxlength="6" style="flex:1;background:rgba(15,23,42,0.8);border:1px solid var(--border);border-radius:8px;padding:8px 12px;color:#fff;" />
+            <input type="text" id="fpCode" autocomplete="off" class="st-clean-input" placeholder="6-digit code" maxlength="6" style="flex:1;letter-spacing:2px;" />
             <button type="button" class="btn primary" id="fpVerifyCodeBtn">Verify</button>
           </div>
         </div>
 
-        <!-- Step 3: New Password & Confirm Password (unlocked after code verification) -->
-        <div id="fpNewPwdBox" style="display:none;margin-bottom:18px;">
-          <label class="modal-label">3. New Password (min 8 chars)</label>
-          <input type="password" id="fpNewPwd" class="neu-input" placeholder="New secure password" minlength="8" style="width:100%;background:rgba(15,23,42,0.8);border:1px solid var(--border);border-radius:8px;padding:8px 12px;color:#fff;margin-bottom:10px;" />
+        <div id="fpNewPwdBox" class="st-reveal" style="display:none;margin-bottom:16px;">
+          <label class="modal-label">New Password</label>
+          <input type="password" id="fpNewPwd" class="st-clean-input" placeholder="Min 8 characters" minlength="8" style="margin-bottom:10px;" />
           <label class="modal-label">Confirm Password</label>
-          <input type="password" id="fpConfirmPwd" class="neu-input" placeholder="Repeat new password" minlength="8" style="width:100%;background:rgba(15,23,42,0.8);border:1px solid var(--border);border-radius:8px;padding:8px 12px;color:#fff;" />
+          <input type="password" id="fpConfirmPwd" class="st-clean-input" placeholder="Repeat new password" minlength="8" />
         </div>
 
-        <!-- Step 4: Post-Reset -->
-        <div id="fpDoneBox" style="display:none;text-align:center;padding:10px 0;">
-          <div style="color:#34d399;font-weight:700;font-size:15px;margin-bottom:8px;">✓ Password Reset Complete</div>
-          <p style="font-size:12.5px;color:var(--txt-2);margin:0 0 16px;">Your password has been updated. Return to the Login page to sign in.</p>
-          <div style="display:flex;gap:10px;justify-content:center;">
-            <button type="button" class="btn primary" id="fpGoLoginBtn">Go to Login Page</button>
-          </div>
+        <div id="fpDoneBox" class="st-reveal" style="display:none;text-align:center;padding:8px 0;">
+          <div style="color:#34d399;font-weight:700;font-size:15px;margin-bottom:14px;">✓ Password Updated</div>
+          <button type="button" class="btn primary" id="fpGoLoginBtn">Back to Sign In</button>
         </div>
 
         <div id="fpFooterBtns" style="display:flex;gap:10px;justify-content:flex-end;">
@@ -2447,10 +2679,10 @@ document.addEventListener('DOMContentLoaded', () => {
       fpUserInp.readOnly = true;
       fpUserInp.style.opacity = '0.7';
       fpUserInp.style.cursor = 'not-allowed';
-      fpUserInp.title = 'While logged in, you can only reset your own password.';
     }
 
     const statusEl = overlay.querySelector('#fpStatusMsg');
+    const searchBtn = overlay.querySelector('#fpSearchBtn');
     const optEmailBtn = overlay.querySelector('#fpOptEmailBtn');
     const optTotpBtn = overlay.querySelector('#fpOptTotpBtn');
     const emailSendRow = overlay.querySelector('#fpEmailSendRow');
@@ -2458,53 +2690,35 @@ document.addEventListener('DOMContentLoaded', () => {
     const codeLabel = overlay.querySelector('#fpCodeLabel');
     const codeInp = overlay.querySelector('#fpCode');
     const verifyBtn = overlay.querySelector('#fpVerifyCodeBtn');
+    const resetBtn = overlay.querySelector('#fpResetBtn');
 
     const setStatus = (msg, ok) => {
-      statusEl.style.display = 'block';
-      statusEl.style.color = ok ? '#34d399' : '#fb7185';
-      statusEl.style.background = ok ? 'rgba(16,185,129,0.1)' : 'rgba(244,63,94,0.1)';
-      statusEl.style.border = ok ? '1px solid rgba(16,185,129,0.3)' : '1px solid rgba(244,63,94,0.3)';
+      statusEl.className = `st-status-pill ${ok ? 'ok' : 'err'}`;
       statusEl.textContent = msg;
     };
 
-    const styleMethodBtn = (btn, selected) => {
-      if (selected) {
-        btn.style.background = 'linear-gradient(135deg,rgba(34,211,238,0.22),rgba(59,130,246,0.22))';
-        btn.style.border = '1px solid rgba(34,211,238,0.75)';
-        btn.style.color = '#fff';
-      } else {
-        btn.style.background = 'rgba(15,23,42,0.75)';
-        btn.style.border = '1px solid var(--border)';
-        btn.style.color = 'var(--txt-2)';
-      }
-    };
-
-    const selectMethod = (method, announce = true) => {
+    const selectMethod = (method, clearStatus = true) => {
       activeMethod = method;
-      styleMethodBtn(optEmailBtn, method === 'email');
-      styleMethodBtn(optTotpBtn, method === 'totp');
+      optEmailBtn.classList.toggle('selected', method === 'email');
+      optTotpBtn.classList.toggle('selected', method === 'totp');
       codeInp.value = '';
+      if (clearStatus) statusEl.className = 'st-status-pill';
       if (method === 'email') {
         emailSendRow.style.display = 'block';
-        codeLabel.textContent = 'Email OTP Code';
-        codeInp.placeholder = 'Enter 6-digit Email OTP';
-        if (announce && lookupData) {
-          setStatus(`Click "Send 6-Digit OTP to Email" to send a code to ${lookupData.masked_email}.`, true);
-        }
+        codeLabel.textContent = 'Email OTP';
+        codeInp.placeholder = '6-digit OTP';
       } else {
         emailSendRow.style.display = 'none';
-        codeLabel.textContent = 'Google Authenticator Code';
-        codeInp.placeholder = 'Enter 6-digit Google Auth code';
-        if (announce && lookupData) {
-          setStatus(`Enter the 6-digit code from Google Authenticator for "${lookupData.username}".`, true);
-        }
+        codeLabel.textContent = 'Google Authenticator';
+        codeInp.placeholder = '6-digit code';
+        codeInp.focus();
       }
     };
 
     const resetVerificationState = () => {
       verifiedCode = '';
       resetToken = '';
-      verifyBtn.disabled = false;
+      setBtnLoading(verifyBtn, false);
       verifyBtn.textContent = 'Verify';
       verifyBtn.style.background = '';
       codeInp.disabled = false;
@@ -2512,9 +2726,9 @@ document.addEventListener('DOMContentLoaded', () => {
       optEmailBtn.disabled = false;
       optTotpBtn.disabled = false;
       sendOtpBtn.disabled = false;
-      sendOtpBtn.textContent = 'Send 6-Digit OTP to Email';
+      sendOtpBtn.textContent = 'Send OTP';
       overlay.querySelector('#fpNewPwdBox').style.display = 'none';
-      overlay.querySelector('#fpResetBtn').style.display = 'none';
+      resetBtn.style.display = 'none';
     };
 
     overlay.querySelector('#fpCancelBtn').addEventListener('click', () => overlay.remove());
@@ -2528,47 +2742,50 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const runLookup = async () => {
       const username = overlay.querySelector('#fpUsername').value.trim();
+      if (!username) {
+        setStatus('Enter a username.', false);
+        return;
+      }
       resetVerificationState();
-      const res = await fetch('/api/auth/forgot-password/lookup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username })
-      });
-      const json = await res.json();
-      if (!res.ok || !json.ok) {
-        overlay.querySelector('#fpRecoveryBox').style.display = 'none';
-        setStatus(json.error?.message || 'Username not found.', false);
-        return;
-      }
-      const d = json.data;
-      lookupData = d;
-      if (!d.has_totp && !d.has_email) {
-        overlay.querySelector('#fpRecoveryBox').style.display = 'none';
-        setStatus('Neither Email OTP nor Google Authenticator is configured for this account. Contact your SOC Admin.', false);
-        return;
-      }
+      setBtnLoading(searchBtn, true, 'Searching…');
+      try {
+        const res = await fetch('/api/auth/forgot-password/lookup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username })
+        });
+        const json = await res.json();
+        setBtnLoading(searchBtn, false);
+        if (!res.ok || !json.ok) {
+          overlay.querySelector('#fpRecoveryBox').style.display = 'none';
+          setStatus(json.error?.message || 'Username not found.', false);
+          return;
+        }
+        const d = json.data;
+        lookupData = d;
+        if (!d.has_totp && !d.has_email) {
+          overlay.querySelector('#fpRecoveryBox').style.display = 'none';
+          setStatus('No recovery method configured. Contact Admin.', false);
+          return;
+        }
 
-      optEmailBtn.style.display = d.has_email ? 'inline-flex' : 'none';
-      optTotpBtn.style.display = d.has_totp ? 'inline-flex' : 'none';
-      if (d.has_email) {
-        optEmailBtn.textContent = d.masked_email ? `Email OTP (${d.masked_email})` : 'Email OTP';
-      }
-      optTotpBtn.textContent = 'Google Authenticator';
+        optEmailBtn.style.display = d.has_email ? 'inline-flex' : 'none';
+        optTotpBtn.style.display = d.has_totp ? 'inline-flex' : 'none';
+        optEmailBtn.textContent = 'Email OTP';
+        optTotpBtn.textContent = 'Google Auth';
+        sendOtpBtn.textContent = d.masked_email ? `Send OTP (${d.masked_email})` : 'Send OTP';
 
-      overlay.querySelector('#fpRecoveryBox').style.display = 'block';
-      const defaultMethod = d.has_totp ? 'totp' : 'email';
-      selectMethod(defaultMethod, false);
-
-      if (d.has_totp && d.has_email) {
-        setStatus(`Account "${d.username}" found! Choose Google Authenticator or Email OTP (${d.masked_email}).`, true);
-      } else if (d.has_totp) {
-        setStatus(`Account "${d.username}" found! Enter your 6-digit Google Authenticator code.`, true);
-      } else {
-        setStatus(`Account "${d.username}" found! Click "Send 6-Digit OTP to Email" (${d.masked_email}).`, true);
+        overlay.querySelector('#fpMethodSection').style.display = (d.has_email && d.has_totp) ? 'block' : 'none';
+        overlay.querySelector('#fpRecoveryBox').style.display = 'block';
+        statusEl.className = 'st-status-pill';
+        selectMethod(d.has_totp ? 'totp' : 'email', true);
+      } catch (e) {
+        setBtnLoading(searchBtn, false);
+        setStatus('Network error while searching.', false);
       }
     };
 
-    overlay.querySelector('#fpSearchBtn').addEventListener('click', runLookup);
+    searchBtn.addEventListener('click', runLookup);
     overlay.querySelector('#fpUsername').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -2578,8 +2795,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     sendOtpBtn.addEventListener('click', async () => {
       const username = overlay.querySelector('#fpUsername').value.trim();
-      sendOtpBtn.disabled = true;
-      sendOtpBtn.textContent = 'Sending OTP...';
+      setBtnLoading(sendOtpBtn, true, 'Sending…');
       try {
         const res = await fetch('/api/auth/forgot-password/request', {
           method: 'POST',
@@ -2587,20 +2803,20 @@ document.addEventListener('DOMContentLoaded', () => {
           body: JSON.stringify({ username, method: 'email' })
         });
         const json = await res.json();
+        setBtnLoading(sendOtpBtn, false);
         if (res.ok && json.ok) {
-          sendOtpBtn.textContent = 'Resend Email OTP';
-          sendOtpBtn.disabled = false;
-          setStatus(json.data?.message || 'OTP sent to your email!', true);
+          sendOtpBtn.textContent = 'Resend OTP';
+          const masked = json.data?.masked_email || lookupData?.masked_email || '';
+          setStatus(json.data?.message || (masked ? `Sent at ${masked} — check inbox/spam.` : 'OTP sent — check inbox/spam.'), true);
           codeInp.focus();
         } else {
-          sendOtpBtn.textContent = 'Send 6-Digit OTP to Email';
-          sendOtpBtn.disabled = false;
-          setStatus(json.error?.message || 'Failed to send OTP email.', false);
+          sendOtpBtn.textContent = lookupData?.masked_email ? `Send OTP (${lookupData.masked_email})` : 'Send OTP';
+          setStatus(json.error?.message || 'Failed to send OTP.', false);
         }
       } catch (e) {
-        sendOtpBtn.textContent = 'Send 6-Digit OTP to Email';
-        sendOtpBtn.disabled = false;
-        setStatus('Network error while sending OTP email.', false);
+        setBtnLoading(sendOtpBtn, false);
+        sendOtpBtn.textContent = lookupData?.masked_email ? `Send OTP (${lookupData.masked_email})` : 'Send OTP';
+        setStatus('Network error while sending OTP.', false);
       }
     });
 
@@ -2608,11 +2824,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const username = overlay.querySelector('#fpUsername').value.trim();
       const code = codeInp.value.trim();
       if (!code) {
-        setStatus('Please enter the 6-digit verification code.', false);
+        setStatus('Enter the 6-digit code.', false);
         return;
       }
-      verifyBtn.disabled = true;
-      verifyBtn.textContent = 'Verifying...';
+      setBtnLoading(verifyBtn, true, 'Verifying…');
       try {
         const res = await fetch('/api/auth/forgot-password/verify-code', {
           method: 'POST',
@@ -2623,25 +2838,25 @@ document.addEventListener('DOMContentLoaded', () => {
         if (res.ok && json.ok) {
           verifiedCode = code;
           resetToken = json.data?.reset_token || '';
+          verifyBtn.classList.remove('st-btn-loading');
+          verifyBtn.disabled = true;
           verifyBtn.textContent = 'Verified ✓';
           verifyBtn.style.background = 'linear-gradient(135deg,#10b981,#059669)';
           codeInp.disabled = true;
           optEmailBtn.disabled = true;
           optTotpBtn.disabled = true;
           sendOtpBtn.disabled = true;
-          setStatus('Verified ✓ — Enter and confirm your new password below.', true);
+          statusEl.className = 'st-status-pill';
           overlay.querySelector('#fpNewPwdBox').style.display = 'block';
-          overlay.querySelector('#fpResetBtn').style.display = 'inline-flex';
+          resetBtn.style.display = 'inline-flex';
           overlay.querySelector('#fpNewPwd').focus();
         } else {
-          verifyBtn.disabled = false;
-          verifyBtn.textContent = 'Verify';
-          setStatus(json.error?.message || 'Wrong or expired verification code.', false);
+          setBtnLoading(verifyBtn, false);
+          setStatus(json.error?.message || 'Invalid or expired code.', false);
         }
       } catch (e) {
-        verifyBtn.disabled = false;
-        verifyBtn.textContent = 'Verify';
-        setStatus('Network error while verifying code.', false);
+        setBtnLoading(verifyBtn, false);
+        setStatus('Network error while verifying.', false);
       }
     };
 
@@ -2653,7 +2868,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     });
 
-    overlay.querySelector('#fpResetBtn').addEventListener('click', async () => {
+    resetBtn.addEventListener('click', async () => {
       const username = overlay.querySelector('#fpUsername').value.trim();
       const new_password = overlay.querySelector('#fpNewPwd').value;
       const confirm_password = overlay.querySelector('#fpConfirmPwd').value;
@@ -2665,26 +2880,33 @@ document.addEventListener('DOMContentLoaded', () => {
         setStatus('Passwords do not match.', false);
         return;
       }
-      const res = await fetch('/api/auth/forgot-password/reset', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, reset_token: resetToken, code: verifiedCode, new_password })
-      });
-      const json = await res.json();
-      if (res.ok && json.ok) {
-        overlay.querySelector('#fpRecoveryBox').style.display = 'none';
-        overlay.querySelector('#fpNewPwdBox').style.display = 'none';
-        overlay.querySelector('#fpFooterBtns').style.display = 'none';
-        overlay.querySelector('#fpDoneBox').style.display = 'block';
-        setStatus('Password saved successfully!', true);
-
-        overlay.querySelector('#fpGoLoginBtn').addEventListener('click', () => {
-          overlay.remove();
-          const loginOv = $('neuLoginOverlay');
-          if (loginOv) loginOv.classList.remove('hidden', 'login-unlocking');
+      setBtnLoading(resetBtn, true, 'Saving…');
+      try {
+        const res = await fetch('/api/auth/forgot-password/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, reset_token: resetToken, code: verifiedCode, new_password })
         });
-      } else {
-        setStatus(json.error?.message || 'Could not reset password.', false);
+        const json = await res.json();
+        setBtnLoading(resetBtn, false);
+        if (res.ok && json.ok) {
+          overlay.querySelector('#fpRecoveryBox').style.display = 'none';
+          overlay.querySelector('#fpNewPwdBox').style.display = 'none';
+          overlay.querySelector('#fpFooterBtns').style.display = 'none';
+          statusEl.className = 'st-status-pill';
+          overlay.querySelector('#fpDoneBox').style.display = 'block';
+
+          overlay.querySelector('#fpGoLoginBtn').addEventListener('click', () => {
+            overlay.remove();
+            const loginOv = $('neuLoginOverlay');
+            if (loginOv) loginOv.classList.remove('hidden', 'login-unlocking');
+          });
+        } else {
+          setStatus(json.error?.message || 'Could not reset password.', false);
+        }
+      } catch (e) {
+        setBtnLoading(resetBtn, false);
+        setStatus('Network error while saving password.', false);
       }
     });
   }

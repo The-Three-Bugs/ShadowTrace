@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
 <link rel="icon" type="image/jpeg" href="{{ url_for('static', filename='logo.jpeg') }}" />
-<script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+<script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js" crossorigin="anonymous"></script>
 <style>
   :root {
     --bg-0: #050811;
@@ -279,14 +279,12 @@
     <a href="/" class="btn btn-primary">
       <i data-lucide="home" style="width:16px;height:16px;"></i> Return to Console
     </a>
-    <button onclick="window.history.back()" class="btn btn-ghost">
+    <button type="button" id="errorBackBtn" class="btn btn-ghost">
       <i data-lucide="arrow-left" style="width:16px;height:16px;"></i> Go Back
     </button>
   </div>
 </div>
 
-<script>
-  if (window.lucide && lucide.createIcons) lucide.createIcons();
-</script>
+<script src="{{ url_for('static', filename='js/error_page.js') }}"></script>
 </body>
 </html>

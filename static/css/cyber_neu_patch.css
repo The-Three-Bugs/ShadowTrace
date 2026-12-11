@@ -1047,3 +1047,150 @@ textarea:focus {
     padding: 14px 14px 95px !important;
   }
 }
+
+/* ============================================================
+   SMOOTH LOADING SPINNERS & CLEAN UI MICRO-ANIMATIONS
+   ============================================================ */
+@keyframes stSpin {
+  0%   { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+@keyframes stModalPop {
+  0%   { opacity: 0; transform: translateY(10px) scale(0.97); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes stFadeSlide {
+  0%   { opacity: 0; transform: translateY(6px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes stOverlayFade {
+  0%   { opacity: 0; }
+  100% { opacity: 1; }
+}
+
+.st-spinner {
+  display: inline-block;
+  width: 15px;
+  height: 15px;
+  border: 2px solid rgba(255, 255, 255, 0.24);
+  border-top-color: currentColor;
+  border-right-color: currentColor;
+  border-radius: 50%;
+  animation: stSpin 0.65s linear infinite;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+.st-spinner.cyan {
+  border-color: rgba(34, 211, 238, 0.2);
+  border-top-color: #22d3ee;
+  border-right-color: #22d3ee;
+}
+
+.st-spinner.lg {
+  width: 24px;
+  height: 24px;
+  border-width: 2.5px;
+}
+
+.st-spin {
+  animation: stSpin 0.7s linear infinite !important;
+}
+
+.st-btn-loading {
+  opacity: 0.85 !important;
+  pointer-events: none;
+  cursor: wait !important;
+}
+
+.st-overlay-anim {
+  animation: stOverlayFade 0.18s ease-out both;
+}
+
+.st-modal-card {
+  animation: stModalPop 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.st-reveal {
+  animation: stFadeSlide 0.22s ease-out both;
+}
+
+.st-status-pill {
+  font-size: 12.5px;
+  line-height: 1.45;
+  padding: 9px 12px;
+  border-radius: 9px;
+  margin-bottom: 12px;
+  display: none;
+  animation: stFadeSlide 0.2s ease-out both;
+}
+
+.st-status-pill.ok {
+  display: block;
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+}
+
+.st-status-pill.err {
+  display: block;
+  color: #fb7185;
+  background: rgba(244, 63, 94, 0.1);
+  border: 1px solid rgba(244, 63, 94, 0.3);
+}
+
+.st-inline-loader {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--txt-2);
+  font-size: 12.5px;
+}
+
+.st-method-btn {
+  flex: 1;
+  font-size: 12.5px;
+  justify-content: center;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid var(--border);
+  color: var(--txt-2);
+  transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease, transform 0.15s ease;
+}
+
+.st-method-btn.selected {
+  background: linear-gradient(135deg, rgba(34, 211, 238, 0.18), rgba(59, 130, 246, 0.18));
+  border-color: rgba(34, 211, 238, 0.72);
+  color: #fff;
+}
+
+.st-method-btn:hover:not(:disabled) {
+  border-color: rgba(34, 211, 238, 0.5);
+  color: #fff;
+}
+
+.st-clean-input {
+  width: 100%;
+  background: rgba(15, 23, 42, 0.82);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 12px;
+  color: #fff;
+  font-size: 13.5px;
+  outline: none;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.st-clean-input:focus {
+  border-color: rgba(34, 211, 238, 0.65);
+  box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.12);
+}
+
+.st-clean-input:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
