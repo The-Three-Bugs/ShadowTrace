@@ -6,6 +6,46 @@ import os
 import secrets
 
 
+_ALLOWED_DOTENV_KEYS = frozenset({
+    'FLASK_ENV',
+    'SECRET_KEY',
+    'FLASK_SECRET_KEY',
+    'DATABASE_PATH',
+    'UPLOAD_FOLDER',
+    'REPORTS_FOLDER',
+    'BACKUPS_FOLDER',
+    'MAX_CONTENT_LENGTH',
+    'SMTP_EMAIL',
+    'SMTP_APP_PASSWORD',
+    'SHADOWTRACE_OTP_KEY',
+})
+
+
+def _load_dotenv():
+    """Load whitelisted key=value pairs from local .env file safely (no symlinks)."""
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
+    if os.path.islink(env_path) or not os.path.isfile(env_path):
+        return
+    try:
+        with open(env_path, 'r', encoding='utf-8') as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                key, value = line.split('=', 1)
+                key = key.strip()
+                if key not in _ALLOWED_DOTENV_KEYS:
+                    continue
+                value = value.strip().strip('"').strip("'")
+                if value:
+                    os.environ.setdefault(key, value)
+    except OSError:
+        pass
+
+
+_load_dotenv()
+
+
 class Config:
     """Base configuration shared by all environments."""
     # Secret key: read from environment, never hardcoded

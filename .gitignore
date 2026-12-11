@@ -8,6 +8,10 @@ reports/
 backups/
 .env
 .env.*
+*.env
+.env.local
+.env.development
+.env.production
 !.env.example
 *.db
 *.sqlite3

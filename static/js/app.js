@@ -2366,16 +2366,18 @@ document.addEventListener('DOMContentLoaded', () => {
   function openForgotPasswordModal() {
     const existing = document.getElementById('forgotPwdOverlay');
     if (existing) existing.remove();
-    let activeMethod = 'email';
+    let activeMethod = 'totp';
     let verifiedCode = '';
+    let resetToken = '';
+    let lookupData = null;
 
     const overlay = document.createElement('div');
     overlay.id = 'forgotPwdOverlay';
     overlay.style.cssText = 'position:fixed;inset:0;z-index:999999;background:rgba(4,7,15,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;';
     overlay.innerHTML = `
-      <div style="width:100%;max-width:450px;background:linear-gradient(160deg,rgba(18,24,42,0.98),rgba(9,13,24,0.98));border:1px solid rgba(34,211,238,0.4);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,0.8);">
-        <h3 style="margin:0 0 6px;color:#fff;font-size:17px;">Reset Password (Google Auth)</h3>
-        <p style="margin:0 0 14px;font-size:12.5px;color:var(--txt-2);">Search your SOC username, verify with your 6-digit Google Authenticator code, then reset.</p>
+      <div style="width:100%;max-width:460px;background:linear-gradient(160deg,rgba(18,24,42,0.98),rgba(9,13,24,0.98));border:1px solid rgba(34,211,238,0.4);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,0.8);">
+        <h3 style="margin:0 0 6px;color:#fff;font-size:17px;">Reset Password</h3>
+        <p style="margin:0 0 14px;font-size:12.5px;color:var(--txt-2);">Search your SOC username, verify via Email OTP or Google Authenticator, then set a new password.</p>
 
         <!-- Step 1: Search Username -->
         <div style="margin-bottom:12px;">
@@ -2388,11 +2390,23 @@ document.addEventListener('DOMContentLoaded', () => {
 
         <div id="fpStatusMsg" style="font-size:12px;padding:8px 12px;border-radius:8px;margin-bottom:12px;display:none;"></div>
 
-        <!-- Step 2: Google Auth Verification -->
+        <!-- Step 2: Verification Method Selection & Code Entry -->
         <div id="fpRecoveryBox" style="display:none;">
-          <label class="modal-label">2. Google Authenticator Code</label>
+          <div id="fpMethodSection" style="margin-bottom:12px;">
+            <label class="modal-label">2. Choose Verification Method</label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn secondary" id="fpOptEmailBtn" style="flex:1;display:none;font-size:12px;justify-content:center;">Email OTP</button>
+              <button type="button" class="btn secondary" id="fpOptTotpBtn" style="flex:1;display:none;font-size:12px;justify-content:center;">Google Auth</button>
+            </div>
+          </div>
+
+          <div id="fpEmailSendRow" style="display:none;margin-bottom:10px;">
+            <button type="button" class="btn secondary" id="fpSendOtpBtn" style="width:100%;justify-content:center;font-size:12.5px;border-color:rgba(34,211,238,0.45);color:#22d3ee;">Send 6-Digit OTP to Email</button>
+          </div>
+
+          <label class="modal-label" id="fpCodeLabel">Verification Code</label>
           <div style="display:flex;gap:8px;margin-bottom:14px;">
-            <input type="text" id="fpCode" autocomplete="off" class="neu-input" placeholder="Enter 6-digit Google Auth code" maxlength="6" style="flex:1;background:rgba(15,23,42,0.8);border:1px solid var(--border);border-radius:8px;padding:8px 12px;color:#fff;" />
+            <input type="text" id="fpCode" autocomplete="off" class="neu-input" placeholder="Enter 6-digit code" maxlength="6" style="flex:1;background:rgba(15,23,42,0.8);border:1px solid var(--border);border-radius:8px;padding:8px 12px;color:#fff;" />
             <button type="button" class="btn primary" id="fpVerifyCodeBtn">Verify</button>
           </div>
         </div>
@@ -2437,6 +2451,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const statusEl = overlay.querySelector('#fpStatusMsg');
+    const optEmailBtn = overlay.querySelector('#fpOptEmailBtn');
+    const optTotpBtn = overlay.querySelector('#fpOptTotpBtn');
+    const emailSendRow = overlay.querySelector('#fpEmailSendRow');
+    const sendOtpBtn = overlay.querySelector('#fpSendOtpBtn');
+    const codeLabel = overlay.querySelector('#fpCodeLabel');
+    const codeInp = overlay.querySelector('#fpCode');
+    const verifyBtn = overlay.querySelector('#fpVerifyCodeBtn');
+
     const setStatus = (msg, ok) => {
       statusEl.style.display = 'block';
       statusEl.style.color = ok ? '#34d399' : '#fb7185';
@@ -2445,10 +2467,68 @@ document.addEventListener('DOMContentLoaded', () => {
       statusEl.textContent = msg;
     };
 
+    const styleMethodBtn = (btn, selected) => {
+      if (selected) {
+        btn.style.background = 'linear-gradient(135deg,rgba(34,211,238,0.22),rgba(59,130,246,0.22))';
+        btn.style.border = '1px solid rgba(34,211,238,0.75)';
+        btn.style.color = '#fff';
+      } else {
+        btn.style.background = 'rgba(15,23,42,0.75)';
+        btn.style.border = '1px solid var(--border)';
+        btn.style.color = 'var(--txt-2)';
+      }
+    };
+
+    const selectMethod = (method, announce = true) => {
+      activeMethod = method;
+      styleMethodBtn(optEmailBtn, method === 'email');
+      styleMethodBtn(optTotpBtn, method === 'totp');
+      codeInp.value = '';
+      if (method === 'email') {
+        emailSendRow.style.display = 'block';
+        codeLabel.textContent = 'Email OTP Code';
+        codeInp.placeholder = 'Enter 6-digit Email OTP';
+        if (announce && lookupData) {
+          setStatus(`Click "Send 6-Digit OTP to Email" to send a code to ${lookupData.masked_email}.`, true);
+        }
+      } else {
+        emailSendRow.style.display = 'none';
+        codeLabel.textContent = 'Google Authenticator Code';
+        codeInp.placeholder = 'Enter 6-digit Google Auth code';
+        if (announce && lookupData) {
+          setStatus(`Enter the 6-digit code from Google Authenticator for "${lookupData.username}".`, true);
+        }
+      }
+    };
+
+    const resetVerificationState = () => {
+      verifiedCode = '';
+      resetToken = '';
+      verifyBtn.disabled = false;
+      verifyBtn.textContent = 'Verify';
+      verifyBtn.style.background = '';
+      codeInp.disabled = false;
+      codeInp.value = '';
+      optEmailBtn.disabled = false;
+      optTotpBtn.disabled = false;
+      sendOtpBtn.disabled = false;
+      sendOtpBtn.textContent = 'Send 6-Digit OTP to Email';
+      overlay.querySelector('#fpNewPwdBox').style.display = 'none';
+      overlay.querySelector('#fpResetBtn').style.display = 'none';
+    };
+
     overlay.querySelector('#fpCancelBtn').addEventListener('click', () => overlay.remove());
 
-    overlay.querySelector('#fpSearchBtn').addEventListener('click', async () => {
+    optEmailBtn.addEventListener('click', () => {
+      if (!resetToken) selectMethod('email', true);
+    });
+    optTotpBtn.addEventListener('click', () => {
+      if (!resetToken) selectMethod('totp', true);
+    });
+
+    const runLookup = async () => {
       const username = overlay.querySelector('#fpUsername').value.trim();
+      resetVerificationState();
       const res = await fetch('/api/auth/forgot-password/lookup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2461,36 +2541,98 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
       }
       const d = json.data;
-      if (!d.has_totp) {
+      lookupData = d;
+      if (!d.has_totp && !d.has_email) {
         overlay.querySelector('#fpRecoveryBox').style.display = 'none';
-        setStatus('Google Authenticator is not connected to this account.', false);
+        setStatus('Neither Email OTP nor Google Authenticator is configured for this account. Contact your SOC Admin.', false);
         return;
       }
-      activeMethod = 'totp';
+
+      optEmailBtn.style.display = d.has_email ? 'inline-flex' : 'none';
+      optTotpBtn.style.display = d.has_totp ? 'inline-flex' : 'none';
+      if (d.has_email) {
+        optEmailBtn.textContent = d.masked_email ? `Email OTP (${d.masked_email})` : 'Email OTP';
+      }
+      optTotpBtn.textContent = 'Google Authenticator';
+
       overlay.querySelector('#fpRecoveryBox').style.display = 'block';
-      setStatus(`Account "${d.username}" found! Enter your 6-digit Google Authenticator code.`, true);
+      const defaultMethod = d.has_totp ? 'totp' : 'email';
+      selectMethod(defaultMethod, false);
+
+      if (d.has_totp && d.has_email) {
+        setStatus(`Account "${d.username}" found! Choose Google Authenticator or Email OTP (${d.masked_email}).`, true);
+      } else if (d.has_totp) {
+        setStatus(`Account "${d.username}" found! Enter your 6-digit Google Authenticator code.`, true);
+      } else {
+        setStatus(`Account "${d.username}" found! Click "Send 6-Digit OTP to Email" (${d.masked_email}).`, true);
+      }
+    };
+
+    overlay.querySelector('#fpSearchBtn').addEventListener('click', runLookup);
+    overlay.querySelector('#fpUsername').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runLookup();
+      }
     });
 
-    const verifyBtn = overlay.querySelector('#fpVerifyCodeBtn');
-    verifyBtn.addEventListener('click', async () => {
+    sendOtpBtn.addEventListener('click', async () => {
       const username = overlay.querySelector('#fpUsername').value.trim();
-      const code = overlay.querySelector('#fpCode').value.trim();
+      sendOtpBtn.disabled = true;
+      sendOtpBtn.textContent = 'Sending OTP...';
+      try {
+        const res = await fetch('/api/auth/forgot-password/request', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, method: 'email' })
+        });
+        const json = await res.json();
+        if (res.ok && json.ok) {
+          sendOtpBtn.textContent = 'Resend Email OTP';
+          sendOtpBtn.disabled = false;
+          setStatus(json.data?.message || 'OTP sent to your email!', true);
+          codeInp.focus();
+        } else {
+          sendOtpBtn.textContent = 'Send 6-Digit OTP to Email';
+          sendOtpBtn.disabled = false;
+          setStatus(json.error?.message || 'Failed to send OTP email.', false);
+        }
+      } catch (e) {
+        sendOtpBtn.textContent = 'Send 6-Digit OTP to Email';
+        sendOtpBtn.disabled = false;
+        setStatus('Network error while sending OTP email.', false);
+      }
+    });
+
+    const runVerify = async () => {
+      const username = overlay.querySelector('#fpUsername').value.trim();
+      const code = codeInp.value.trim();
+      if (!code) {
+        setStatus('Please enter the 6-digit verification code.', false);
+        return;
+      }
       verifyBtn.disabled = true;
       verifyBtn.textContent = 'Verifying...';
       try {
         const res = await fetch('/api/auth/forgot-password/verify-code', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, code, method: 'totp' })
+          body: JSON.stringify({ username, code, method: activeMethod })
         });
         const json = await res.json();
         if (res.ok && json.ok) {
           verifiedCode = code;
+          resetToken = json.data?.reset_token || '';
           verifyBtn.textContent = 'Verified ✓';
           verifyBtn.style.background = 'linear-gradient(135deg,#10b981,#059669)';
+          codeInp.disabled = true;
+          optEmailBtn.disabled = true;
+          optTotpBtn.disabled = true;
+          sendOtpBtn.disabled = true;
           setStatus('Verified ✓ — Enter and confirm your new password below.', true);
           overlay.querySelector('#fpNewPwdBox').style.display = 'block';
           overlay.querySelector('#fpResetBtn').style.display = 'inline-flex';
+          overlay.querySelector('#fpNewPwd').focus();
         } else {
           verifyBtn.disabled = false;
           verifyBtn.textContent = 'Verify';
@@ -2500,6 +2642,14 @@ document.addEventListener('DOMContentLoaded', () => {
         verifyBtn.disabled = false;
         verifyBtn.textContent = 'Verify';
         setStatus('Network error while verifying code.', false);
+      }
+    };
+
+    verifyBtn.addEventListener('click', runVerify);
+    codeInp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (!verifyBtn.disabled) runVerify();
       }
     });
 
@@ -2518,7 +2668,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const res = await fetch('/api/auth/forgot-password/reset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, code: verifiedCode, new_password })
+        body: JSON.stringify({ username, reset_token: resetToken, code: verifiedCode, new_password })
       });
       const json = await res.json();
       if (res.ok && json.ok) {
