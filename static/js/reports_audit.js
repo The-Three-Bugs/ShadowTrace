@@ -131,7 +131,7 @@
     const id = getRunId();
     if (window.setBtnLoading && btn) window.setBtnLoading(btn, true, 'Verifying…');
     try {
-      const res = await fetch(`/api/investigations/${id}/verify-integrity`);
+      const res = await fetch(`/api/investigations/${id}/verify-integrity`, { method: 'POST' });
       const json = await res.json();
       if (!json.ok && !json.status) {
         const errMsg = typeof json.error === 'string' ? json.error : (json.error?.message || json.message || 'Verification could not be completed.');
