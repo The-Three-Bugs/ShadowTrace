@@ -1636,3 +1636,267 @@ textarea:focus {
   cursor: not-allowed;
   pointer-events: none;
 }
+
+/* ============ MINIMALIST TOP AREA & BRAND (NO RGB / NO NEON GLOW) ============ */
+.bg-orb,
+.bg-scanline {
+  display: none !important;
+}
+.bg-layer::before {
+  background: linear-gradient(180deg, #070a12 0%, #090d18 100%) !important;
+}
+.bg-grid {
+  opacity: 0.25 !important;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 4px 6px 14px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.brand-mark,
+.brand-mark.video-active {
+  width: 34px !important;
+  height: 34px !important;
+  border-radius: 8px !important;
+  background: #0f1422 !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  box-shadow: none !important;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.brand-name {
+  font-size: 15px !important;
+  font-weight: 650 !important;
+  letter-spacing: -0.02em !important;
+  color: #f8fafc !important;
+  line-height: 1.2;
+}
+.brand-name span {
+  background: none !important;
+  -webkit-background-clip: initial !important;
+  background-clip: initial !important;
+  color: #94a3b8 !important;
+  font-weight: 500;
+}
+.brand-sub {
+  font-size: 9.5px !important;
+  color: #64748b !important;
+  letter-spacing: 0.12em !important;
+  margin-top: 2px;
+}
+
+.topbar {
+  display: flex;
+  align-items: center !important;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 14px !important;
+  margin-bottom: 20px !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07) !important;
+}
+.crumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px !important;
+  color: #64748b !important;
+  margin-bottom: 3px;
+}
+.crumb-root {
+  color: #64748b !important;
+}
+.crumb-current {
+  color: #cbd5e1 !important;
+  font-weight: 500;
+}
+.crumb svg,
+.crumb i {
+  width: 12px !important;
+  height: 12px !important;
+  color: #475569 !important;
+}
+.page-title {
+  font-size: 21px !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.025em !important;
+  color: #f8fafc !important;
+  background: none !important;
+  -webkit-background-clip: initial !important;
+  background-clip: initial !important;
+  line-height: 1.25;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px !important;
+}
+.pill-select {
+  height: 36px;
+  padding: 0 12px !important;
+  border-radius: 8px !important;
+  background: rgba(15, 20, 34, 0.85) !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  box-shadow: none !important;
+  font-size: 12px !important;
+  color: #cbd5e1 !important;
+  font-family: 'JetBrains Mono', monospace;
+}
+.pill-select i,
+.pill-select svg {
+  width: 14px !important;
+  height: 14px !important;
+  color: #64748b !important;
+}
+
+.topbar .icon-btn {
+  width: 36px !important;
+  height: 36px !important;
+  border-radius: 8px !important;
+  background: rgba(15, 20, 34, 0.85) !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  box-shadow: none !important;
+  color: #94a3b8 !important;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.topbar .icon-btn:hover {
+  background: rgba(255, 255, 255, 0.06) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #f8fafc !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+.auth-user-pill {
+  height: 36px;
+  padding: 0 6px 0 8px !important;
+  gap: 9px !important;
+  border-radius: 8px !important;
+  background: rgba(15, 20, 34, 0.85) !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  box-shadow: none !important;
+}
+.auth-user-pill:hover {
+  border-color: rgba(255, 255, 255, 0.15) !important;
+  box-shadow: none !important;
+}
+.auth-user-avatar {
+  width: 24px !important;
+  height: 24px !important;
+  border-radius: 6px !important;
+  background: rgba(255, 255, 255, 0.07) !important;
+  color: #cbd5e1 !important;
+  box-shadow: none !important;
+}
+.auth-user-avatar i,
+.auth-user-avatar svg {
+  width: 13px !important;
+  height: 13px !important;
+}
+.auth-user-name {
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  color: #f1f5f9 !important;
+}
+.auth-user-role {
+  font-size: 9.5px !important;
+  color: #64748b !important;
+  letter-spacing: 0.06em !important;
+}
+.auth-logout-btn {
+  width: 26px !important;
+  height: 26px !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  color: #64748b !important;
+  margin-left: 2px;
+}
+.auth-logout-btn:hover {
+  background: rgba(244, 63, 94, 0.12) !important;
+  border-color: rgba(244, 63, 94, 0.25) !important;
+  color: #fb7185 !important;
+  transform: none !important;
+}
+
+/* ============ SKELETON LOADERS & OPTIMISTIC SYNC STATES ============ */
+.st-skel {
+  position: relative;
+  overflow: hidden;
+  background: rgba(30, 41, 66, 0.65);
+  border-radius: 7px;
+}
+.st-skel::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(148, 163, 184, 0.14) 50%,
+    transparent 100%
+  );
+  animation: stSkelShimmer 1.35s ease-in-out infinite;
+}
+@keyframes stSkelShimmer {
+  100% { transform: translateX(100%); }
+}
+
+.st-skel-card {
+  background: rgba(15, 20, 34, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 16px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.st-skel-kpi {
+  min-height: 124px;
+  justify-content: space-between;
+}
+.st-skel-line { height: 12px; }
+.st-skel-line.xs { width: 42%; height: 10px; }
+.st-skel-line.sm { width: 58%; height: 11px; }
+.st-skel-line.md { width: 32%; height: 14px; }
+.st-skel-line.lg { width: 48%; height: 28px; border-radius: 8px; }
+.st-skel-block {
+  width: 100%;
+  height: 185px;
+  border-radius: 12px;
+}
+.st-skel-block.tall {
+  height: 220px;
+}
+.st-skel-cell {
+  height: 13px;
+  border-radius: 6px;
+}
+.st-skel-row td {
+  padding-top: 13px !important;
+  padding-bottom: 13px !important;
+}
+.st-skel-audit-card {
+  background: rgba(15, 20, 34, 0.76);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 14px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 132px;
+}
+.st-optimistic-row {
+  opacity: 0.78;
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+.st-optimistic-removing {
+  opacity: 0.25;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
