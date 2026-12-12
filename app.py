@@ -130,15 +130,17 @@ def add_security_headers(response):
     elif path.startswith('/api/'):
         response.headers.setdefault('Cache-Control', 'no-store')
 
-    # Gzip compression for JSON/HTML/CSS/JS payloads > 1KB
+    # Gzip compression for static assets & non-auth telemetry APIs > 1KB
+    # Explicitly excludes '/' (HTML with CSRF token) and '/api/auth/*' to prevent BREACH (ST-RT-003)
     if (
         not response.direct_passthrough
         and response.status_code == 200
         and 'gzip' in (request.headers.get('Accept-Encoding', '')).lower()
         and 'Content-Encoding' not in response.headers
+        and (path.startswith('/static/') or (path.startswith('/api/') and not path.startswith('/api/auth/')))
     ):
         ctype = (response.content_type or '').lower()
-        if any(t in ctype for t in ('application/json', 'text/html', 'text/css', 'javascript')):
+        if any(t in ctype for t in ('application/json', 'text/css', 'javascript')):
             raw = response.get_data()
             if len(raw) > 1024:
                 compressed = gzip.compress(raw, compresslevel=5)
@@ -490,7 +492,7 @@ def index():
 def api_login():
     data = request.get_json(silent=True) or {}
     username = (data.get('username') or '').strip()
-    password = (data.get('password') or '').strip()
+    password = data.get('password') or ''
 
     client_ip = request.remote_addr or 'unknown'
     ip_throttle_key = f"login_ip:{client_ip}"
@@ -763,8 +765,8 @@ def validate_password_policy(password):
 @login_required
 def api_change_password():
     data = request.get_json(silent=True) or {}
-    current_password = (data.get('current_password') or '').strip()
-    new_password = (data.get('new_password') or '').strip()
+    current_password = data.get('current_password') or ''
+    new_password = data.get('new_password') or ''
 
     if not current_password or not new_password:
         return jsonify({
@@ -1805,6 +1807,9 @@ def get_finding_details(finding_id):
     if not row:
         conn.close()
         return jsonify({'ok': False, 'error': 'Finding not found'}), 404
+    if not _can_access_investigation_id(cursor, row['investigation_id']):
+        conn.close()
+        return jsonify({'ok': False, 'error': 'Access denied to this finding.'}), 403
         
     finding = dict(row)
     
@@ -1838,9 +1843,13 @@ def update_finding_status(finding_id):
     cursor = conn.cursor()
     
     cursor.execute('SELECT * FROM findings WHERE id = ?', (finding_id,))
-    if not cursor.fetchone():
+    finding_row = cursor.fetchone()
+    if not finding_row:
         conn.close()
         return jsonify({'ok': False, 'error': 'Finding not found'}), 404
+    if not _can_access_investigation_id(cursor, finding_row['investigation_id']):
+        conn.close()
+        return jsonify({'ok': False, 'error': 'Access denied to this finding.'}), 403
         
     cursor.execute('UPDATE findings SET status = ? WHERE id = ?', (new_status, finding_id))
     conn.commit()
@@ -1863,9 +1872,13 @@ def add_finding_note(finding_id):
     cursor = conn.cursor()
     
     cursor.execute('SELECT * FROM findings WHERE id = ?', (finding_id,))
-    if not cursor.fetchone():
+    finding_row = cursor.fetchone()
+    if not finding_row:
         conn.close()
         return jsonify({'ok': False, 'error': 'Finding not found'}), 404
+    if not _can_access_investigation_id(cursor, finding_row['investigation_id']):
+        conn.close()
+        return jsonify({'ok': False, 'error': 'Access denied to this finding.'}), 403
         
     cursor.execute('INSERT INTO finding_notes (finding_id, note_text) VALUES (?, ?)', (finding_id, note_text))
     note_id = cursor.lastrowid
@@ -2260,6 +2273,18 @@ def _can_access_investigation(inv_row) -> bool:
     owner_id = inv_row['user_id'] if 'user_id' in inv_row.keys() else None
     return owner_id is None or owner_id == session.get('user_id')
 
+def _can_access_investigation_id(cursor, inv_id) -> bool:
+    """Enforce object-level authorization by investigation_id for child resources (ST-RT-002)."""
+    if not inv_id:
+        return True
+    if session.get('role') in ADMIN_ROLES:
+        return True
+    cursor.execute('SELECT id, user_id FROM investigations WHERE id = ?', (inv_id,))
+    inv_row = cursor.fetchone()
+    if not inv_row:
+        return False
+    return _can_access_investigation(inv_row)
+
 @app.route('/api/investigations/<int:id>', methods=['GET'])
 @login_required
 def get_investigation_details(id):
@@ -2543,6 +2568,9 @@ def get_evidence_details(id):
                 'message': 'Evidence record not found.'
             }
         }), 404
+    if not _can_access_investigation_id(cursor, row['investigation_id']):
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'Access denied.'}}), 403
         
     ev = dict(row)
     stored_path = os.path.join(EVIDENCE_DIR, os.path.basename(ev['stored_filename'] or ''))
@@ -2588,6 +2616,7 @@ def get_all_runs():
     return jsonify({'ok': True, 'data': runs})
 
 @app.route('/api/runs/<int:run_id>/activate', methods=['POST'])
+@login_required
 def activate_run(run_id):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -2661,7 +2690,12 @@ def report_preview(run_id):
 
 # TASK 4 — PDF Report Generator
 @app.route('/api/investigations/<int:run_id>/reports', methods=['POST'])
+@login_required
 def generate_report(run_id):
+    client_ip = request.remote_addr or 'unknown'
+    if not check_rate_limit(f"{client_ip}:pdf_report", limit_seconds=2.0):
+        return jsonify({'ok': False, 'error': {'code': 'RATE_LIMIT_EXCEEDED', 'message': 'Please wait a moment before generating another PDF report.'}}), 429
+
     conn = get_db_connection()
     cursor = conn.cursor()
 
@@ -2939,9 +2973,14 @@ def get_activity(run_id):
 # TASK 6 — Audit Trail: Get all activity (all runs)
 @app.route('/api/activity', methods=['GET'])
 def get_all_activity():
+    client_ip = request.remote_addr or 'unknown'
+    if not check_rate_limit(f"{client_ip}:activity", limit_seconds=0.15):
+        return jsonify({'ok': False, 'error': {'code': 'RATE_LIMIT_EXCEEDED', 'message': 'Too many rapid requests.'}}), 429
+
     action_type = request.args.get('action_type', '').strip()
     date_from   = request.args.get('date_from', '').strip()
     date_to     = request.args.get('date_to', '').strip()
+    limit       = max(1, min(1000, request.args.get('limit', 1000, type=int) or 1000))
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -2961,7 +3000,8 @@ def get_all_activity():
         query += ' AND timestamp <= ?'
         params.append(date_to_val)
 
-    query += ' ORDER BY timestamp DESC, id DESC'
+    query += ' ORDER BY timestamp DESC, id DESC LIMIT ?'
+    params.append(limit)
     cursor.execute(query, params)
     rows = cursor.fetchall()
     conn.close()
@@ -2972,8 +3012,8 @@ def get_all_activity():
 # SECURITY-4 — Operational & Integrity Endpoints
 # ─────────────────────────────────────────────────────────
 
-# SHA-256 Evidence Verification (SECURITY-4 Section 3 & 15)
-@app.route('/api/investigations/<int:run_id>/verify-integrity', methods=['GET', 'POST'])
+# SHA-256 Evidence Verification (SECURITY-4 Section 3 & 15, ST-RT-005 POST-only)
+@app.route('/api/investigations/<int:run_id>/verify-integrity', methods=['POST'])
 def verify_evidence_integrity(run_id):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -3192,6 +3232,10 @@ def get_investigation_events(investigation_id):
     
     conn = get_db_connection()
     cursor = conn.cursor()
+
+    if not _can_access_investigation_id(cursor, investigation_id):
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'Access denied to this investigation.'}}), 403
     
     query = 'SELECT * FROM log_events WHERE investigation_id = ?'
     params = [investigation_id]
@@ -3260,10 +3304,14 @@ def get_event_detail(event_id):
     cursor = conn.cursor()
     cursor.execute('SELECT * FROM log_events WHERE id = ?', (event_id,))
     row = cursor.fetchone()
-    conn.close()
-    
     if not row:
+        conn.close()
         return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'Event not found.'}}), 404
+    ev_inv_id = row['investigation_id'] if 'investigation_id' in row.keys() else None
+    if not _can_access_investigation_id(cursor, ev_inv_id):
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'Access denied.'}}), 403
+    conn.close()
         
     return jsonify({
         'ok': True,
@@ -3274,6 +3322,11 @@ def get_event_detail(event_id):
 def get_processing_summary(evidence_id):
     conn = get_db_connection()
     cursor = conn.cursor()
+    cursor.execute('SELECT investigation_id FROM evidence_files WHERE id = ?', (evidence_id,))
+    ev_owner = cursor.fetchone()
+    if ev_owner and not _can_access_investigation_id(cursor, ev_owner['investigation_id']):
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'Access denied.'}}), 403
     cursor.execute('SELECT * FROM processing_runs WHERE evidence_id = ? ORDER BY id DESC LIMIT 1', (evidence_id,))
     row = cursor.fetchone()
     

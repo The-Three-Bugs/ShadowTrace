@@ -72,10 +72,10 @@ window.setCsrfToken = (tok) => {
       }
       return null;
     },
-    set(key, data, ttlMs = 60000) {
+    set(key, data, ttlMs = 60000, { memoryOnly = false } = {}) {
       const entry = { data, exp: Date.now() + ttlMs, ts: Date.now() };
       mem.set(key, entry);
-      writeStorage(key, entry);
+      if (!memoryOnly) writeStorage(key, entry);
       return data;
     },
     invalidate(prefix = '') {
@@ -89,7 +89,7 @@ window.setCsrfToken = (tok) => {
         }
       } catch (_) {}
     },
-    async swr(key, fetcher, { ttlMs = 60000, onData, force = false } = {}) {
+    async swr(key, fetcher, { ttlMs = 60000, onData, force = false, memoryOnly = false } = {}) {
       const cached = !force ? this.get(key) : null;
       if (cached !== null && typeof onData === 'function') {
         onData(cached, true);
@@ -100,7 +100,7 @@ window.setCsrfToken = (tok) => {
           .then(fetcher)
           .then((fresh) => {
             if (fresh !== undefined && fresh !== null) {
-              this.set(key, fresh, ttlMs);
+              this.set(key, fresh, ttlMs, { memoryOnly });
             }
             return fresh;
           })
@@ -2274,6 +2274,7 @@ function initNeumorphicAuth() {
 
   // Logout Handlers
   async function performLogout() {
+    if (window.stCache) window.stCache.invalidate('');
     try {
       await api.logout();
     } catch (_) {}
@@ -2448,12 +2449,13 @@ async function checkSession() {
 }
 
 function reloadAuthenticatedWorkspace() {
-  loadStats();
-  loadLogs();
-  loadUploadHistory();
-  loadThreats();
-  loadInvestigations();
-  if (typeof window.populateReportRuns === 'function') window.populateReportRuns();
+  if (window.stCache) window.stCache.invalidate('');
+  loadStats(true);
+  loadLogs(true);
+  loadUploadHistory(true);
+  loadThreats(true);
+  loadInvestigations(true);
+  if (typeof window.populateReportRuns === 'function') window.populateReportRuns(true);
 }
 
 function updateAuthUI(user) {
@@ -2592,7 +2594,7 @@ async function loadRbacUsers(force = false) {
       const res = await fetch('/api/users');
       if (!res.ok) return { ok: false, data: [] };
       return res.json();
-    }, { ttlMs: 180000, force, onData: renderUsers });
+    }, { ttlMs: 180000, force, memoryOnly: true, onData: renderUsers });
   } catch (e) {
     console.error('Failed to load RBAC users:', e);
   }
