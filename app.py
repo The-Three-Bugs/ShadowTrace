@@ -1022,10 +1022,20 @@ def send_otp_email(to_email, username, otp_code):
                     return True, 'OTP sent'
             return False, 'Email API rejected the delivery request.'
         except urllib.error.HTTPError as e:
-            app.logger.warning('Brevo API HTTP error: %s', e.code)
+            err_body = ''
+            try:
+                err_body = e.read().decode('utf-8', errors='replace')[:300]
+            except Exception:
+                pass
+            app.logger.warning('Brevo API HTTP %s: %s', e.code, err_body)
+            low = err_body.lower()
+            if 'unrecognised ip' in low or 'unrecognized ip' in low or 'authorized ip' in low or 'ip address' in low:
+                return False, 'Brevo blocked this server IP. Disable "Authorized IPs" blocking in Brevo → Security → Authorized IPs.'
+            if 'sender' in low or 'not valid' in low or 'verified' in low:
+                return False, f'Sender email ({sender_email}) is not verified in Brevo → Senders.'
             if e.code in (401, 403):
-                return False, 'Brevo API key is invalid or sender email is not verified.'
-            return False, 'Email delivery service returned an error. Please verify sender settings.'
+                return False, 'Brevo rejected the API key (ensure BREVO_API_KEY starts with xkeysib- from Brevo → SMTP & API → API Keys, and check Authorized IPs).'
+            return False, 'Email delivery service returned an error. Please check Render logs.'
         except Exception as e:
             app.logger.warning('Brevo API error: %s', e)
             return False, 'Unable to reach Brevo email API. Please try again later.'
