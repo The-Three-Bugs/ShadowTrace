@@ -108,9 +108,8 @@ def process_csv_content(file_stream, max_rows=10000):
         try:
             def _get(field, default=''):
                 idx = col_map.get(field)
-                if idx is not None and len(row) > idx:
-                    val = row[idx].strip()
-                    return val if val else default
+                if idx is not None:
+                    return row[idx].strip() if len(row) > idx else ''
                 return default
 
             raw_ts = _get('timestamp', '2026-10-14 00:00:00')
@@ -128,8 +127,10 @@ def process_csv_content(file_stream, max_rows=10000):
             elif log_source and event_type.lower() == log_source.lower():
                 event_type = f"{log_source}_event"
 
-            # Validation checks
+            # Validation checks & field length limits
             reasons = []
+            if len(username) > 255 or len(source_ip) > 255 or len(event_type) > 255 or len(status) > 255 or len(raw_ts) > 255:
+                reasons.append("Field length exceeds maximum allowed limit (255 characters)")
             if not source_ip:
                 reasons.append("Missing source_ip")
             if not event_type:

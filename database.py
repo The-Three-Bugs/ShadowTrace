@@ -249,7 +249,7 @@ def init_db():
         )
     ''')
     
-    # 5. Analysis runs table (Member 3)
+    # 5. Analysis runs table (Member 3 & 4)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS analysis_runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -261,10 +261,10 @@ def init_db():
             valid_records INTEGER DEFAULT 0,
             invalid_records INTEGER DEFAULT 0,
             suspicious_count INTEGER DEFAULT 0,
+            rules_evaluated INTEGER DEFAULT 3,
             status TEXT DEFAULT 'Completed',
             sha256_hash TEXT,
             stored_filename TEXT,
-            rules_evaluated INTEGER DEFAULT 3,
             FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE SET NULL,
             FOREIGN KEY (evidence_id) REFERENCES evidence_files(id) ON DELETE SET NULL
         )
@@ -284,7 +284,7 @@ def init_db():
     if 'stored_filename' not in ar_columns:
         cursor.execute("ALTER TABLE analysis_runs ADD COLUMN stored_filename TEXT")
     
-    # 6. Log events table (Member 2 & 3)
+    # 6. Log events table (Member 2, 3 & 4)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS log_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -300,8 +300,7 @@ def init_db():
             status TEXT,
             severity TEXT DEFAULT 'Low',
             detection_reason TEXT,
-            FOREIGN KEY (run_id) REFERENCES analysis_runs(id) ON DELETE CASCADE
-            FOREIGN KEY (run_id) REFERENCES analysis_runs(id),
+            FOREIGN KEY (run_id) REFERENCES analysis_runs(id) ON DELETE CASCADE,
             FOREIGN KEY (investigation_id) REFERENCES investigations(id),
             FOREIGN KEY (evidence_id) REFERENCES evidence_files(id)
         )
@@ -321,49 +320,6 @@ def init_db():
             FOREIGN KEY (run_id) REFERENCES analysis_runs(id) ON DELETE CASCADE
         )
     ''')
-    
-    # Evidence metadata & integrity table (Member 4 - SECURITY-4 Requirement 2 & 3)
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS evidence (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id INTEGER,
-            original_filename TEXT NOT NULL,
-            stored_filename TEXT NOT NULL,
-            file_path TEXT NOT NULL,
-            file_size INTEGER DEFAULT 0,
-            sha256_hash TEXT NOT NULL,
-            uploaded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            verification_status TEXT DEFAULT 'Verified',
-            FOREIGN KEY (run_id) REFERENCES analysis_runs(id) ON DELETE CASCADE
-        )
-    ''')
-
-    # Reports table (Member 4)
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS reports (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id INTEGER,
-            report_name TEXT NOT NULL,
-            generated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            file_path TEXT,
-            report_status TEXT DEFAULT 'Generated',
-            FOREIGN KEY (run_id) REFERENCES analysis_runs(id) ON DELETE CASCADE
-        )
-    ''')
-
-    # Audit Trail table (Member 4 - SECURITY-4 Requirement 10)
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS audit_trail (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id INTEGER,
-            action_type TEXT NOT NULL,
-            description TEXT,
-            related_record_type TEXT,
-            related_record_id INTEGER,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
-
     
     # 8. Findings table (Member 3 PRD)
     cursor.execute('''
@@ -412,6 +368,48 @@ def init_db():
             severity TEXT DEFAULT 'Medium',
             details TEXT,
             client_ip TEXT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    # 12. Evidence metadata & integrity table (Member 4 - SECURITY-4 Requirement 2 & 3)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS evidence (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER,
+            original_filename TEXT NOT NULL,
+            stored_filename TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            file_size INTEGER DEFAULT 0,
+            sha256_hash TEXT NOT NULL,
+            uploaded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            verification_status TEXT DEFAULT 'Verified',
+            FOREIGN KEY (run_id) REFERENCES analysis_runs(id) ON DELETE CASCADE
+        )
+    ''')
+
+    # 13. Reports table (Member 4)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER,
+            report_name TEXT NOT NULL,
+            generated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            file_path TEXT,
+            report_status TEXT DEFAULT 'Generated',
+            FOREIGN KEY (run_id) REFERENCES analysis_runs(id) ON DELETE CASCADE
+        )
+    ''')
+
+    # 14. Audit Trail table (Member 4 - SECURITY-4 Requirement 10)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS audit_trail (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER,
+            action_type TEXT NOT NULL,
+            description TEXT,
+            related_record_type TEXT,
+            related_record_id INTEGER,
             timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
         )
     ''')
