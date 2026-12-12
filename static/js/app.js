@@ -118,6 +118,8 @@ const viewMeta = {
   analyzer: { title: 'Log Analyzer', crumb: 'Log Analyzer' },
   investigations: { title: 'Investigation Management', crumb: 'Investigations' },
   threats: { title: 'Threat Detection', crumb: 'Threat Detection' },
+  reports: { title: 'Reports & Export', crumb: 'Reports & Export' },
+  audit: { title: 'Audit Trail', crumb: 'Audit Trail' },
   settings: { title: 'Settings', crumb: 'Settings' }
 };
 
@@ -136,6 +138,7 @@ function switchView(view) {
   if (view === 'investigations') loadInvestigations();
   if (view === 'threats') loadThreats();
   if (view === 'reports' && typeof window.populateReportRuns === 'function') window.populateReportRuns();
+  if (view === 'audit' && typeof window.loadAuditTrail === 'function') window.loadAuditTrail();
 }
 
 document.querySelectorAll('.nav-item').forEach((el) => {
@@ -672,6 +675,25 @@ function sevBadge(sev) {
 async function loadStats() {
   try {
     const s = await api.stats();
+    const hasData = Boolean(s && (s.has_data === true || (s.total_events || 0) > 0));
+    const statsSection = $('dashboardStatsSection');
+    const emptyState = $('dashboardEmptyState');
+
+    if (!hasData) {
+      if (statsSection) statsSection.style.display = 'none';
+      if (emptyState) emptyState.style.display = 'flex';
+      if (state.charts.normal) { state.charts.normal.destroy(); state.charts.normal = null; }
+      if (state.charts.severity) { state.charts.severity.destroy(); state.charts.severity = null; }
+      if (state.charts.timeline) { state.charts.timeline.destroy(); state.charts.timeline = null; }
+      $('lastRunLabel').textContent = 'No analysis yet';
+      $('engineStatus').textContent = 'Engine Idle';
+      if (window.lucide && lucide.createIcons) lucide.createIcons();
+      return;
+    }
+
+    if (emptyState) emptyState.style.display = 'none';
+    if (statsSection) statsSection.style.display = 'block';
+
     countUp($('kpiTotal'), s.total_events || 0);
     countUp($('kpiSuspicious'), s.suspicious_events || 0);
     countUp($('kpiCritical'), s.critical_alerts || 0);
@@ -789,27 +811,98 @@ async function runSample() {
   const existing = document.getElementById('simProgressOverlay');
   if (existing) existing.remove();
 
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const nowStamp = () => {
+    const d = new Date();
+    return d.toTimeString().slice(0, 8);
+  };
+
+  const scenarioProfiles = {
+    mixed: {
+      ips: ['185.220.101.44:22', '45.155.205.91:443', '91.132.147.203:8080', '203.0.113.55:3306', '192.168.1.22:443', '10.0.0.34:445'],
+      users: ['admin', 'root', 'ckent', 'jdoe', 'asmith', 'sec_ops'],
+      alerts: [
+        'Rule 1 triggered: 8 rapid failed logins on admin from 185.220.101.44',
+        'Rule 3 triggered: Post-failure account takeover pattern on ckent',
+        'Rule 2 triggered: Perimeter port_scan burst from 203.0.113.55'
+      ]
+    },
+    brute_force: {
+      ips: ['185.220.101.44:22', '45.155.205.91:22', '91.132.147.203:3389', '194.26.135.88:22', '192.168.1.50:443'],
+      users: ['admin', 'root', 'sysadmin', 'db_admin', 'deploy_bot', 'sec_ops'],
+      alerts: [
+        'Rule 1 triggered: Credential stuffing wave across 4 external IPs',
+        'Rule 1 triggered: High-velocity SSH auth failures targeting root & sysadmin',
+        'Escalating brute-force sources to Critical severity'
+      ]
+    },
+    takeover: {
+      ips: ['185.220.101.44:443', '91.132.147.203:8080', '194.26.135.88:443', '10.0.0.15:445', '192.168.1.80:443'],
+      users: ['tstark', 'bwayne', 'dprince', 'ckent', 'nromanoff'],
+      alerts: [
+        'Rule 3 triggered: Failed login spike followed by sudden login success on tstark',
+        'Rule 3 triggered: Anomalous post-compromise file_access & api_request on bwayne',
+        'Lateral session correlation flagged for dprince'
+      ]
+    },
+    ddos_probe: {
+      ips: ['185.220.101.44:80', '45.155.205.91:443', '91.132.147.203:8080', '194.26.135.88:3306', '203.0.113.55:22'],
+      users: ['unknown', 'api_gateway', 'edge_proxy', 'jdoe', 'pparker'],
+      alerts: [
+        'Rule 2 triggered: High-frequency port_scan & unauthorized_access bursts',
+        'Rule 2 triggered: Perimeter firewall access_denied flood from 4 external IPs',
+        'Correlating DDoS probe signatures across edge endpoints'
+      ]
+    }
+  };
+  const profile = scenarioProfiles[scenario] || scenarioProfiles.mixed;
+
   const overlay = document.createElement('div');
   overlay.id = 'simProgressOverlay';
-  overlay.style.cssText = 'position:fixed;inset:0;z-index:999999;background:rgba(4,7,15,0.84);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;';
+  overlay.style.cssText = 'position:fixed;inset:0;z-index:999999;background:rgba(4,7,15,0.86);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;';
   overlay.innerHTML = `
-    <div style="width:100%;max-width:460px;background:linear-gradient(160deg,rgba(18,24,42,0.98),rgba(9,13,24,0.98));border:1px solid rgba(34,211,238,0.45);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,0.85),0 0 30px rgba(34,211,238,0.12);">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+    <div class="sim-modal-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
         <span id="simLiveBadge" style="display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;letter-spacing:0.8px;text-transform:uppercase;color:#22d3ee;background:rgba(34,211,238,0.12);border:1px solid rgba(34,211,238,0.35);padding:4px 10px;border-radius:999px;">
           <span style="width:7px;height:7px;border-radius:50%;background:#22d3ee;box-shadow:0 0 8px #22d3ee;animation:pulse 1s infinite;"></span>
-          Live Simulation Started
+          Live Telemetry Simulation
         </span>
-        <span id="simPctText" style="font-family:'JetBrains Mono',monospace;font-size:16px;font-weight:700;color:#22d3ee;">0%</span>
+        <span id="simPctText" style="font-family:'JetBrains Mono',monospace;font-size:17px;font-weight:700;color:#22d3ee;">0%</span>
       </div>
-      <h3 id="simModalTitle" style="margin:0 0 6px;color:#fff;font-size:17px;">${escapeHtml(scenarioLabel)}</h3>
-      <p id="simStepText" style="margin:0 0 16px;font-size:12.5px;color:var(--txt-2);">Initializing real-time threat stream…</p>
+      <h3 id="simModalTitle" style="margin:0 0 4px;color:#fff;font-size:18px;">${escapeHtml(scenarioLabel)}</h3>
+      <p id="simStepText" style="margin:0;font-size:12.5px;color:var(--txt-2);">Bootstrapping real-time SOC threat telemetry engine…</p>
+
+      <div class="sim-visual-row">
+        <div class="sim-radar" id="simRadar">
+          <div class="sim-radar-ring"></div>
+          <div class="sim-radar-ring inner"></div>
+          <div class="sim-radar-crosshair"></div>
+          <div class="sim-radar-sweep"></div>
+          <span class="sim-radar-blip b1"></span>
+          <span class="sim-radar-blip b2"></span>
+          <span class="sim-radar-blip b3"></span>
+        </div>
+        <div>
+          <div class="sim-stage-pills" id="simStagePills">
+            <span class="sim-stage-pill" data-stage="1">1. Telemetry Init</span>
+            <span class="sim-stage-pill" data-stage="2">2. Scanning IPs</span>
+            <span class="sim-stage-pill" data-stage="3">3. Scanning Users</span>
+            <span class="sim-stage-pill" data-stage="4">4. Threat Rules</span>
+            <span class="sim-stage-pill" data-stage="5">5. Persist</span>
+          </div>
+          <div style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.08em;color:var(--txt-3);margin-bottom:6px;font-weight:600;" id="simScannerLabel">Active Targets</div>
+          <div class="sim-scanner-chips" id="simScannerChips"></div>
+        </div>
+      </div>
+
+      <div class="sim-terminal" id="simTerminal"></div>
 
       <div style="width:100%;height:10px;background:rgba(15,23,42,0.9);border-radius:999px;overflow:hidden;border:1px solid rgba(120,145,200,0.2);margin-bottom:16px;">
-        <div id="simProgressBar" style="width:0%;height:100%;background:linear-gradient(90deg,#22d3ee,#a78bfa);box-shadow:0 0 12px rgba(34,211,238,0.6);transition:width 0.15s ease;"></div>
+        <div id="simProgressBar" style="width:0%;height:100%;background:linear-gradient(90deg,#22d3ee,#8b5cf6,#34d399);box-shadow:0 0 12px rgba(34,211,238,0.6);transition:width 0.35s ease;"></div>
       </div>
 
-      <div id="simResultsBox" style="display:none;background:rgba(10,15,30,0.75);border:1px solid rgba(52,211,153,0.3);border-radius:12px;padding:14px;margin-bottom:16px;">
-        <div style="color:#34d399;font-weight:700;font-size:13px;margin-bottom:10px;">✓ Simulation Done — Results Summary</div>
+      <div id="simResultsBox" style="display:none;background:rgba(10,15,30,0.78);border:1px solid rgba(52,211,153,0.35);border-radius:12px;padding:14px;margin-bottom:16px;">
+        <div style="color:#34d399;font-weight:700;font-size:13px;margin-bottom:10px;">✓ Simulation Complete — Verified Results Summary</div>
         <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;text-align:center;">
           <div style="background:rgba(255,255,255,0.03);padding:8px;border-radius:8px;">
             <div style="font-size:10.5px;color:var(--txt-3);text-transform:uppercase;">Total Events</div>
@@ -827,6 +920,7 @@ async function runSample() {
       </div>
 
       <div id="simModalFooter" style="display:none;justify-content:flex-end;gap:10px;">
+        <button type="button" class="btn ghost" id="simCloseBtn">Close</button>
         <button type="button" class="btn primary" id="simViewResultsBtn">View Results</button>
       </div>
     </div>
@@ -837,6 +931,10 @@ async function runSample() {
   const pctEl = overlay.querySelector('#simPctText');
   const stepEl = overlay.querySelector('#simStepText');
   const badgeEl = overlay.querySelector('#simLiveBadge');
+  const radarEl = overlay.querySelector('#simRadar');
+  const chipsEl = overlay.querySelector('#simScannerChips');
+  const scannerLabelEl = overlay.querySelector('#simScannerLabel');
+  const termEl = overlay.querySelector('#simTerminal');
 
   const setProgress = (pct, msg) => {
     barEl.style.width = `${pct}%`;
@@ -844,32 +942,124 @@ async function runSample() {
     if (msg) stepEl.textContent = msg;
   };
 
+  const setStage = (stageNum) => {
+    overlay.querySelectorAll('.sim-stage-pill').forEach((el) => {
+      const n = parseInt(el.dataset.stage, 10);
+      el.classList.toggle('done', n < stageNum);
+      el.classList.toggle('active', n === stageNum);
+    });
+  };
+
+  const pushTerm = (tag, tagClass, msg) => {
+    const line = document.createElement('div');
+    line.className = 'sim-term-line';
+    line.innerHTML = `<span class="sim-term-ts">[${nowStamp()}]</span><span class="sim-term-tag ${tagClass}">${escapeHtml(tag)}</span><span class="sim-term-msg">${escapeHtml(msg)}</span>`;
+    termEl.appendChild(line);
+    termEl.scrollTop = termEl.scrollHeight;
+  };
+
+  const pushChip = (text, cls = '') => {
+    const chip = document.createElement('span');
+    chip.className = `sim-chip ${cls}`.trim();
+    chip.textContent = text;
+    chipsEl.appendChild(chip);
+    while (chipsEl.children.length > 6) {
+      chipsEl.removeChild(chipsEl.firstChild);
+    }
+  };
+
   resetPipeline();
   setPipeline(1, 'Generating real-time threat simulation…');
 
   try {
-    setProgress(15, 'Generating real-time threat telemetry & timestamps…');
+    // Stage 1: Telemetry Init (0% -> 16%)
+    setStage(1);
+    setProgress(8, 'Initializing real-time SOC threat stream & subnets…');
+    scannerLabelEl.textContent = 'Subnets & Sensors';
+    pushChip('192.168.1.0/24');
+    pushChip('10.0.0.0/24');
+    pushTerm('INIT', 'scan', `Loaded scenario profile: ${scenarioLabel}`);
     const apiPromise = api.loadSample(scenario);
+    await wait(550);
+    setProgress(16, 'Synchronizing packet capture & synthetic log stream…');
+    pushTerm('STREAM', 'scan', 'Opening virtual SIEM collector & timestamp normalizer…');
+    await wait(500);
 
-    await new Promise((r) => setTimeout(r, 220));
-    setProgress(40, 'Streaming CSV log events & computing SHA-256 hash…');
-    setPipeline(2, 'Validating records…');
+    // Stage 2: Scanning IPs & Endpoints (16% -> 46%)
+    setStage(2);
+    chipsEl.innerHTML = '';
+    scannerLabelEl.textContent = 'Scanning Source IPs & Ports';
+    setPipeline(2, 'Scanning source IPs and network endpoints…');
+    setProgress(22, 'Scanning source IPs, ports, and perimeter traffic…');
+    for (let i = 0; i < profile.ips.length; i++) {
+      const ipPort = profile.ips[i];
+      const isExternal = !ipPort.startsWith('192.168.') && !ipPort.startsWith('10.0.');
+      pushChip(ipPort, isExternal ? 'alert' : '');
+      pushTerm(
+        'SCAN IP',
+        isExternal ? 'warn' : 'scan',
+        `Probing ${ipPort} — ${isExternal ? 'external origin flagged for deep inspection' : 'internal host telemetry nominal'}`
+      );
+      const pct = Math.min(46, 22 + Math.round(((i + 1) / profile.ips.length) * 24));
+      setProgress(pct, `Scanning endpoint ${ipPort} (${i + 1}/${profile.ips.length})…`);
+      await wait(340);
+    }
 
-    await new Promise((r) => setTimeout(r, 240));
-    setProgress(70, 'Running SOC detection rules (Brute Force, Takeover, Probe)…');
+    // Stage 3: Scanning Users & Auth Sessions (46% -> 72%)
+    setStage(3);
+    chipsEl.innerHTML = '';
+    scannerLabelEl.textContent = 'Auditing User Accounts & Sessions';
+    setProgress(50, 'Auditing user accounts, login bursts, and privilege changes…');
+    for (let i = 0; i < profile.users.length; i++) {
+      const uname = profile.users[i];
+      const isPriv = ['admin', 'root', 'sysadmin', 'db_admin', 'sec_ops', 'ckent', 'tstark', 'bwayne'].includes(uname);
+      pushChip(`@${uname}`, isPriv ? 'user' : '');
+      pushTerm(
+        'SCAN USER',
+        isPriv ? 'user' : 'scan',
+        `Inspecting auth trail for user "${uname}" — ${isPriv ? 'checking failed logins & lateral access' : 'verifying baseline session activity'}`
+      );
+      const pct = Math.min(72, 50 + Math.round(((i + 1) / profile.users.length) * 22));
+      setProgress(pct, `Auditing user account @${uname} (${i + 1}/${profile.users.length})…`);
+      await wait(320);
+    }
+
+    // Stage 4: Evaluating Detection Rules & Hashing (72% -> 90%)
+    setStage(4);
+    chipsEl.innerHTML = '';
+    scannerLabelEl.textContent = 'SOC Detection Rules & Hashing';
     setPipeline(3, 'Applying detection rules…');
+    setProgress(76, 'Evaluating SOC detection rules & correlating attack chains…');
+    for (let i = 0; i < profile.alerts.length; i++) {
+      pushChip(`RULE-${i + 1} MATCH`, 'alert');
+      pushTerm('DETECT', 'alert', profile.alerts[i]);
+      const pct = Math.min(88, 76 + (i + 1) * 4);
+      setProgress(pct, `Correlating threat signatures (${i + 1}/${profile.alerts.length})…`);
+      await wait(440);
+    }
 
+    // Stage 5: Persisting Results (90% -> 100%)
+    setStage(5);
+    setPipeline(4, 'Saving results & cryptographic evidence…');
+    setProgress(92, 'Computing SHA-256 evidence digest & persisting to SQLite…');
     const res = await apiPromise;
+    const shortHash = res.sha256 ? `${res.sha256.slice(0, 18)}…` : 'verified';
+    pushChip(`SHA-256 OK`);
+    pushTerm('CRYPTO', 'ok', `Evidence sealed with SHA-256 (${shortHash})`);
+    await wait(450);
 
-    setProgress(90, 'Persisting findings & evidence to SQLite…');
-    setPipeline(4, 'Saving results…');
-    await new Promise((r) => setTimeout(r, 200));
+    overlay.querySelectorAll('.sim-stage-pill').forEach((el) => {
+      el.classList.remove('active');
+      el.classList.add('done');
+    });
+    radarEl.classList.add('done');
+    setProgress(100, 'Live simulation complete! All events and threats persisted.');
+    pushTerm('DONE', 'ok', `Analyzed ${res.stats?.total ?? 0} events · ${res.stats?.suspicious ?? 0} suspicious flagged.`);
 
-    setProgress(100, 'Simulation complete! All events analyzed.');
     badgeEl.style.color = '#34d399';
     badgeEl.style.background = 'rgba(16,185,129,0.12)';
     badgeEl.style.borderColor = 'rgba(16,185,129,0.35)';
-    badgeEl.innerHTML = '✓ Simulation Done';
+    badgeEl.innerHTML = '✓ Simulation Complete';
     pctEl.style.color = '#34d399';
 
     overlay.querySelector('#simResTotal').textContent = res.stats?.total ?? 0;
@@ -887,6 +1077,9 @@ async function runSample() {
     if (typeof window.populateReportRuns === 'function') window.populateReportRuns();
     setPipeline(5, 'Done.');
 
+    overlay.querySelector('#simCloseBtn').addEventListener('click', () => {
+      overlay.remove();
+    });
     overlay.querySelector('#simViewResultsBtn').addEventListener('click', () => {
       overlay.remove();
       switchView('analyzer');
@@ -898,7 +1091,13 @@ async function runSample() {
 }
 
 function showRunStats(s) {
-  $('runStats').style.display = 'grid';
+  const el = $('runStats');
+  if (!el) return;
+  if (!s || !(s.total > 0)) {
+    el.style.display = 'none';
+    return;
+  }
+  el.style.display = 'grid';
   $('rsTotal').textContent = s.total || 0;
   $('rsValid').textContent = s.valid || 0;
   $('rsInvalid').textContent = s.invalid || 0;
@@ -1290,6 +1489,8 @@ function bindQuickActions() {
   $('qaUpload').addEventListener('click', () => { switchView('analyzer'); setTimeout(() => $('fileInput').click(), 300); });
   $('qaSample').addEventListener('click', runSample);
   $('qaThreats').addEventListener('click', () => switchView('threats'));
+  $('emptyUploadBtn')?.addEventListener('click', () => { switchView('analyzer'); setTimeout(() => $('fileInput').click(), 300); });
+  $('emptySimBtn')?.addEventListener('click', runSample);
   $('refreshBtn').addEventListener('click', async () => {
     const btn = $('refreshBtn');
     const icon = btn.querySelector('svg, i');
@@ -1905,7 +2106,70 @@ function initNeumorphicAuth() {
   if (topbarLogoutBtn) topbarLogoutBtn.addEventListener('click', performLogout);
   if (settingsLogoutBtn) settingsLogoutBtn.addEventListener('click', performLogout);
 
+  // Reusable Password Policy Evaluator & Eye Visibility Helper
+  const PASSWORD_POLICY_MSG = 'Password must be at least 8 characters and include an uppercase letter, a lowercase letter, and a special character.';
+
+  function evaluatePasswordPolicy(pwd) {
+    const val = String(pwd || '');
+    const length = val.length >= 8;
+    const upper = /[A-Z]/.test(val);
+    const lower = /[a-z]/.test(val);
+    const special = /[^A-Za-z0-9]/.test(val);
+    return { length, upper, lower, special, valid: length && upper && lower && special };
+  }
+
+  function bindPasswordEyeToggles(root = document) {
+    root.querySelectorAll('.pwd-eye-btn[data-toggle-pwd]').forEach((btn) => {
+      if (btn.dataset.eyeBound === '1') return;
+      btn.dataset.eyeBound = '1';
+      btn.addEventListener('click', () => {
+        const targetId = btn.dataset.togglePwd;
+        const input = root.querySelector(`#${targetId}`) || document.getElementById(targetId);
+        if (!input) return;
+        const show = input.getAttribute('type') === 'password';
+        input.setAttribute('type', show ? 'text' : 'password');
+        btn.innerHTML = `<i data-lucide="${show ? 'eye-off' : 'eye'}"></i>`;
+        if (window.lucide && lucide.createIcons) lucide.createIcons();
+      });
+    });
+  }
+
+  function bindPasswordPolicyTracker({ inputEl, confirmEl, rulesEl, submitBtn }) {
+    if (!inputEl || !rulesEl) return () => {};
+    const update = () => {
+      const val = inputEl.value || '';
+      const res = evaluatePasswordPolicy(val);
+      const hasTyped = val.length > 0;
+      ['length', 'upper', 'lower', 'special'].forEach((key) => {
+        const item = rulesEl.querySelector(`.pwd-rule-item[data-rule="${key}"]`);
+        if (!item) return;
+        item.classList.toggle('met', res[key]);
+        item.classList.toggle('unmet', hasTyped && !res[key]);
+      });
+      if (submitBtn) {
+        const confirmOk = !confirmEl || (confirmEl.value.length > 0 && confirmEl.value === val);
+        submitBtn.disabled = !(res.valid && confirmOk);
+      }
+    };
+    inputEl.addEventListener('input', update);
+    if (confirmEl) confirmEl.addEventListener('input', update);
+    update();
+    return update;
+  }
+
+  window.evaluatePasswordPolicy = evaluatePasswordPolicy;
+  window.bindPasswordEyeToggles = bindPasswordEyeToggles;
+  window.bindPasswordPolicyTracker = bindPasswordPolicyTracker;
+  bindPasswordEyeToggles(document);
+
   // Change Password Handler (Settings View)
+  const updateChangePwdRules = bindPasswordPolicyTracker({
+    inputEl: $('newPasswordInput'),
+    confirmEl: $('confirmPasswordInput'),
+    rulesEl: $('changePwdRules'),
+    submitBtn: $('changePasswordBtn')
+  });
+
   if (changePasswordForm) {
     changePasswordForm.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -1913,12 +2177,12 @@ function initNeumorphicAuth() {
       const newP = $('newPasswordInput') ? $('newPasswordInput').value : '';
       const confP = $('confirmPasswordInput') ? $('confirmPasswordInput').value : '';
 
-      if (newP !== confP) {
-        toast('error', 'Validation Error', 'New passwords do not match.');
+      if (!evaluatePasswordPolicy(newP).valid) {
+        toast('error', 'Weak Password', PASSWORD_POLICY_MSG);
         return;
       }
-      if (newP.length < 8) {
-        toast('error', 'Weak Password', 'Password must be at least 8 characters long.');
+      if (newP !== confP) {
+        toast('error', 'Validation Error', 'New passwords do not match.');
         return;
       }
 
@@ -1933,6 +2197,7 @@ function initNeumorphicAuth() {
         if (status === 200 && data.ok) {
           toast('success', 'Password Updated', 'Please sign in with your new password.');
           changePasswordForm.reset();
+          updateChangePwdRules();
           setTimeout(() => {
             performLogout();
           }, 1200);
@@ -1943,6 +2208,7 @@ function initNeumorphicAuth() {
         toast('error', 'Error', 'Failed to communicate with authentication server.');
       } finally {
         setBtnLoading(pwdBtn, false);
+        updateChangePwdRules();
       }
     });
   }
@@ -2305,6 +2571,14 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   const createUserForm = $('createUserForm');
+  const updateCreateUserPwdRules = window.bindPasswordPolicyTracker
+    ? window.bindPasswordPolicyTracker({
+        inputEl: $('newSocPassword'),
+        rulesEl: $('newSocPwdRules'),
+        submitBtn: $('createSocUserBtn')
+      })
+    : () => {};
+
   if (createUserForm) {
     createUserForm.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -2312,6 +2586,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const email = $('newSocEmail') ? $('newSocEmail').value.trim() : '';
       const password = $('newSocPassword').value;
       const role = $('newSocRole').value;
+      if (window.evaluatePasswordPolicy && !window.evaluatePasswordPolicy(password).valid) {
+        toast('error', 'Weak Password', 'Password must be at least 8 characters and include an uppercase letter, a lowercase letter, and a special character.');
+        return;
+      }
       const btn = $('createSocUserBtn');
       setBtnLoading(btn, true, 'Adding…');
       try {
@@ -2324,6 +2602,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (res.ok && json.ok) {
           toast('success', 'User Created', `Created ${username} (${role}).`);
           createUserForm.reset();
+          updateCreateUserPwdRules();
           loadRbacUsers();
         } else {
           toast('error', 'Creation Failed', json.error?.message || 'Could not create user.');
@@ -2332,6 +2611,7 @@ document.addEventListener('DOMContentLoaded', () => {
         toast('error', 'Error', 'Failed to communicate with server.');
       } finally {
         setBtnLoading(btn, false);
+        updateCreateUserPwdRules();
       }
     });
   }
@@ -2650,9 +2930,25 @@ document.addEventListener('DOMContentLoaded', () => {
 
         <div id="fpNewPwdBox" class="st-reveal" style="display:none;margin-bottom:16px;">
           <label class="modal-label">New Password</label>
-          <input type="password" id="fpNewPwd" class="st-clean-input" placeholder="Min 8 characters" minlength="8" style="margin-bottom:10px;" />
+          <div class="pwd-eye-wrap" style="margin-bottom:8px;">
+            <input type="password" id="fpNewPwd" class="st-clean-input has-pwd-eye" placeholder="Min 8 chars, A-Z, a-z, special" minlength="8" />
+            <button type="button" class="pwd-eye-btn" data-toggle-pwd="fpNewPwd" title="Show / hide password" aria-label="Toggle password visibility">
+              <i data-lucide="eye"></i>
+            </button>
+          </div>
+          <div class="pwd-rules-box" id="fpPwdRules" style="margin-top:0;margin-bottom:12px;grid-template-columns:1fr;">
+            <div class="pwd-rule-item" data-rule="length"><span class="pwd-rule-dot"></span>Minimum 8 characters</div>
+            <div class="pwd-rule-item" data-rule="upper"><span class="pwd-rule-dot"></span>At least 1 uppercase letter (A–Z)</div>
+            <div class="pwd-rule-item" data-rule="lower"><span class="pwd-rule-dot"></span>At least 1 lowercase letter (a–z)</div>
+            <div class="pwd-rule-item" data-rule="special"><span class="pwd-rule-dot"></span>At least 1 special character (!@#$%…)</div>
+          </div>
           <label class="modal-label">Confirm Password</label>
-          <input type="password" id="fpConfirmPwd" class="st-clean-input" placeholder="Repeat new password" minlength="8" />
+          <div class="pwd-eye-wrap">
+            <input type="password" id="fpConfirmPwd" class="st-clean-input has-pwd-eye" placeholder="Repeat new password" minlength="8" />
+            <button type="button" class="pwd-eye-btn" data-toggle-pwd="fpConfirmPwd" title="Show / hide password" aria-label="Toggle password visibility">
+              <i data-lucide="eye"></i>
+            </button>
+          </div>
         </div>
 
         <div id="fpDoneBox" class="st-reveal" style="display:none;text-align:center;padding:8px 0;">
@@ -2692,6 +2988,17 @@ document.addEventListener('DOMContentLoaded', () => {
     const verifyBtn = overlay.querySelector('#fpVerifyCodeBtn');
     const resetBtn = overlay.querySelector('#fpResetBtn');
 
+    if (window.bindPasswordEyeToggles) window.bindPasswordEyeToggles(overlay);
+    if (window.lucide && lucide.createIcons) lucide.createIcons();
+    const updateFpPwdRules = window.bindPasswordPolicyTracker
+      ? window.bindPasswordPolicyTracker({
+          inputEl: overlay.querySelector('#fpNewPwd'),
+          confirmEl: overlay.querySelector('#fpConfirmPwd'),
+          rulesEl: overlay.querySelector('#fpPwdRules'),
+          submitBtn: resetBtn
+        })
+      : () => {};
+
     const setStatus = (msg, ok) => {
       statusEl.className = `st-status-pill ${ok ? 'ok' : 'err'}`;
       statusEl.textContent = msg;
@@ -2728,6 +3035,11 @@ document.addEventListener('DOMContentLoaded', () => {
       sendOtpBtn.disabled = false;
       sendOtpBtn.textContent = 'Send OTP';
       overlay.querySelector('#fpNewPwdBox').style.display = 'none';
+      const fpNewEl = overlay.querySelector('#fpNewPwd');
+      const fpConfEl = overlay.querySelector('#fpConfirmPwd');
+      if (fpNewEl) fpNewEl.value = '';
+      if (fpConfEl) fpConfEl.value = '';
+      updateFpPwdRules();
       resetBtn.style.display = 'none';
     };
 
@@ -2872,8 +3184,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const username = overlay.querySelector('#fpUsername').value.trim();
       const new_password = overlay.querySelector('#fpNewPwd').value;
       const confirm_password = overlay.querySelector('#fpConfirmPwd').value;
-      if (new_password.length < 8) {
-        setStatus('Password must be at least 8 characters.', false);
+      if (window.evaluatePasswordPolicy && !window.evaluatePasswordPolicy(new_password).valid) {
+        setStatus('Password must be at least 8 characters and include an uppercase letter, a lowercase letter, and a special character.', false);
         return;
       }
       if (new_password !== confirm_password) {

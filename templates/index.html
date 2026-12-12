@@ -166,6 +166,25 @@
     <!-- ================= DASHBOARD ================= -->
     <section class="view active" id="view-dashboard">
 
+      <!-- Empty state shown when no analysis/simulation has been run -->
+      <div class="card dashboard-empty-state" id="dashboardEmptyState" style="display:none;">
+        <div class="dashboard-empty-icon">
+          <i data-lucide="radar"></i>
+        </div>
+        <h2>No Security Analysis Yet</h2>
+        <p>Upload a CSV log file or launch a Live Simulation to populate real-time threat telemetry, charts, and security metrics.</p>
+        <div class="dashboard-empty-actions">
+          <button class="btn primary" id="emptyUploadBtn">
+            <i data-lucide="upload-cloud"></i> Upload &amp; Analyze CSV
+          </button>
+          <button class="btn secondary" id="emptySimBtn">
+            <i data-lucide="cpu"></i> Run Live Simulation
+          </button>
+        </div>
+      </div>
+
+      <!-- Stats & charts shown ONLY when analysis data exists -->
+      <div id="dashboardStatsSection" style="display:none;">
       <div class="kpi-grid">
         <div class="kpi tilt" data-accent="cyan">
           <div class="kpi-inner">
@@ -281,6 +300,7 @@
             </button>
           </div>
         </div>
+      </div>
       </div>
     </section>
 
@@ -674,18 +694,25 @@
     <section class="view" id="view-audit">
       <div class="card">
         <div class="card-head">
-          <h3>Audit Trail</h3>
+          <div>
+            <h3>Audit Trail</h3>
+            <p class="card-sub" id="auditCountLabel">Loading all audit records…</p>
+          </div>
+          <span class="card-chip cyan" id="auditCountBadge">0 Records</span>
         </div>
 
         <!-- Filters -->
-        <div class="filters" style="margin-bottom:18px;flex-wrap:wrap;">
+        <div class="filters" style="margin-bottom:20px;flex-wrap:wrap;">
           <select id="auditActionFilter" class="select">
             <option value="">All Action Types</option>
             <option value="CSV_PROCESSED">CSV Processed</option>
+            <option value="EVIDENCE_UPLOADED">Evidence Uploaded</option>
             <option value="REPORT_GENERATED">Report Generated</option>
             <option value="EXPORT_EVENTS">Export Events</option>
             <option value="EXPORT_FINDINGS">Export Findings</option>
             <option value="EXPORT_EVIDENCE">Export Evidence</option>
+            <option value="INTEGRITY_CHECK">Integrity Check</option>
+            <option value="DATABASE_BACKUP">Database Backup</option>
           </select>
           <div class="date-filter-wrap">
             <label for="auditDateFrom" style="color: #22d3ee;" title="Filter Start Date"><i data-lucide="calendar" style="width:13px;height:13px;margin-right:4px;"></i>From:</label>
@@ -703,18 +730,9 @@
           </button>
         </div>
 
-        <!-- Activity Table -->
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>#</th><th>Timestamp</th><th>Action</th><th>Description</th><th>Record Type</th><th>Record ID</th>
-              </tr>
-            </thead>
-            <tbody id="auditTableBody">
-              <tr class="empty-row"><td colspan="6">Click Filter to load activity history.</td></tr>
-            </tbody>
-          </table>
+        <!-- Audit Grid -->
+        <div class="audit-grid" id="auditGrid">
+          <div class="audit-grid-empty">Loading audit history…</div>
         </div>
       </div>
     </section>
@@ -773,25 +791,40 @@
             <form id="changePasswordForm" autocomplete="off">
               <div class="form-group" style="margin-bottom: 12px;">
                 <label class="modal-label" for="currentPasswordInput">Current Password</label>
-                <div class="neu-input-wrap">
+                <div class="neu-input-wrap pwd-eye-wrap">
                   <i data-lucide="lock" class="input-icon"></i>
-                  <input type="password" id="currentPasswordInput" class="neu-input" placeholder="Current password" required />
+                  <input type="password" id="currentPasswordInput" class="neu-input has-pwd-eye" placeholder="Current password" required />
+                  <button type="button" class="pwd-eye-btn" data-toggle-pwd="currentPasswordInput" title="Show / hide password" aria-label="Toggle password visibility">
+                    <i data-lucide="eye"></i>
+                  </button>
                 </div>
               </div>
 
               <div class="form-group" style="margin-bottom: 12px;">
                 <label class="modal-label" for="newPasswordInput">New Password</label>
-                <div class="neu-input-wrap">
+                <div class="neu-input-wrap pwd-eye-wrap">
                   <i data-lucide="shield-alert" class="input-icon"></i>
-                  <input type="password" id="newPasswordInput" class="neu-input" placeholder="Min 8 characters" minlength="8" required />
+                  <input type="password" id="newPasswordInput" class="neu-input has-pwd-eye" placeholder="Min 8 chars, A-Z, a-z, special" minlength="8" required />
+                  <button type="button" class="pwd-eye-btn" data-toggle-pwd="newPasswordInput" title="Show / hide password" aria-label="Toggle password visibility">
+                    <i data-lucide="eye"></i>
+                  </button>
+                </div>
+                <div class="pwd-rules-box" id="changePwdRules">
+                  <div class="pwd-rule-item" data-rule="length"><span class="pwd-rule-dot"></span>Minimum 8 characters</div>
+                  <div class="pwd-rule-item" data-rule="upper"><span class="pwd-rule-dot"></span>At least 1 uppercase letter (A–Z)</div>
+                  <div class="pwd-rule-item" data-rule="lower"><span class="pwd-rule-dot"></span>At least 1 lowercase letter (a–z)</div>
+                  <div class="pwd-rule-item" data-rule="special"><span class="pwd-rule-dot"></span>At least 1 special character (!@#$%…)</div>
                 </div>
               </div>
 
               <div class="form-group" style="margin-bottom: 18px;">
                 <label class="modal-label" for="confirmPasswordInput">Confirm Password</label>
-                <div class="neu-input-wrap">
+                <div class="neu-input-wrap pwd-eye-wrap">
                   <i data-lucide="shield-check" class="input-icon"></i>
-                  <input type="password" id="confirmPasswordInput" class="neu-input" placeholder="Repeat new password" minlength="8" required />
+                  <input type="password" id="confirmPasswordInput" class="neu-input has-pwd-eye" placeholder="Repeat new password" minlength="8" required />
+                  <button type="button" class="pwd-eye-btn" data-toggle-pwd="confirmPasswordInput" title="Show / hide password" aria-label="Toggle password visibility">
+                    <i data-lucide="eye"></i>
+                  </button>
                 </div>
               </div>
 
@@ -799,7 +832,7 @@
                 <button type="button" class="btn ghost" id="settingsForgotPwdBtn" style="font-size:12px;color:var(--cyan);">
                   <i data-lucide="help-circle"></i> Forgot Password?
                 </button>
-                <button type="submit" class="btn primary" id="changePasswordBtn">
+                <button type="submit" class="btn primary" id="changePasswordBtn" disabled>
                   <i data-lucide="check"></i> Update Password
                 </button>
               </div>
@@ -955,8 +988,11 @@
               </div>
               <div>
                 <label class="modal-label" for="newSocPassword">Password</label>
-                <div class="neu-input-wrap">
-                  <input type="password" id="newSocPassword" class="neu-input" placeholder="Min 8 chars" minlength="8" required />
+                <div class="neu-input-wrap pwd-eye-wrap">
+                  <input type="password" id="newSocPassword" class="neu-input has-pwd-eye" placeholder="Min 8 chars, A-Z, a-z, special" minlength="8" required />
+                  <button type="button" class="pwd-eye-btn" data-toggle-pwd="newSocPassword" title="Show / hide password" aria-label="Toggle password visibility">
+                    <i data-lucide="eye"></i>
+                  </button>
                 </div>
               </div>
               <div>
@@ -967,9 +1003,15 @@
                   <option value="Admin">Admin</option>
                 </select>
               </div>
-              <button type="submit" class="btn primary" id="createSocUserBtn" style="height:40px;">
+              <button type="submit" class="btn primary" id="createSocUserBtn" style="height:40px;" disabled>
                 <i data-lucide="user-plus"></i> Add
               </button>
+              <div class="pwd-rules-box compact" id="newSocPwdRules" style="grid-column: 1 / -1; margin-top: 2px;">
+                <div class="pwd-rule-item" data-rule="length"><span class="pwd-rule-dot"></span>Minimum 8 characters</div>
+                <div class="pwd-rule-item" data-rule="upper"><span class="pwd-rule-dot"></span>At least 1 uppercase letter (A–Z)</div>
+                <div class="pwd-rule-item" data-rule="lower"><span class="pwd-rule-dot"></span>At least 1 lowercase letter (a–z)</div>
+                <div class="pwd-rule-item" data-rule="special"><span class="pwd-rule-dot"></span>At least 1 special character (!@#$%…)</div>
+              </div>
             </form>
 
             <div class="table-scroll" style="max-height: 260px;">
