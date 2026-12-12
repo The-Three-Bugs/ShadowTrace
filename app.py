@@ -961,24 +961,22 @@ def verify_totp(secret, code):
     return verify_totp_step(secret, code, last_step=0) is not None
 
 def send_otp_email(to_email, username, otp_code):
+    import json as _json
+    import urllib.request
+    import urllib.error
+
     sender_email = os.environ.get('SMTP_EMAIL', '').strip()
+    brevo_key = os.environ.get('BREVO_API_KEY', '').strip()
+    resend_key = os.environ.get('RESEND_API_KEY', '').strip()
     app_password = (
         os.environ.get('SMTP_APP_PASSWORD')
         or os.environ.get('SHADOWTRACE_OTP_KEY')
         or ''
     ).replace(' ', '').strip()
-    if not sender_email:
-        return False, 'SMTP_EMAIL is not configured in .env.'
-    if not app_password:
-        return False, 'SMTP_APP_PASSWORD is not configured in .env.'
 
     safe_user = html.escape(str(username or ''))
     safe_otp = html.escape(str(otp_code or ''))
-
-    msg = MIMEMultipart('alternative')
-    msg['Subject'] = f'ShadowTrace SOC — Verification Code: {safe_otp}'
-    msg['From'] = f'ShadowTrace SOC Security <{sender_email}>'
-    msg['To'] = to_email
+    subject = f'ShadowTrace SOC — Verification Code: {safe_otp}'
 
     html_body = f"""
     <div style="font-family:Inter,Arial,sans-serif;background:#0a0f1e;color:#e2e8f0;padding:24px;border-radius:12px;border:1px solid #1e293b;">
@@ -997,6 +995,79 @@ def send_otp_email(to_email, username, otp_code):
       </p>
     </div>
     """
+
+    # Primary HTTPS delivery for cloud hosts (e.g. Render Free) where outbound SMTP ports 465/587 are blocked
+    if brevo_key:
+        if not sender_email:
+            return False, 'SMTP_EMAIL is required as the verified sender address for Brevo.'
+        try:
+            payload = _json.dumps({
+                'sender': {'name': 'ShadowTrace SOC Security', 'email': sender_email},
+                'to': [{'email': to_email, 'name': str(username or '')}],
+                'subject': subject,
+                'htmlContent': html_body,
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                'https://api.brevo.com/v3/smtp/email',
+                data=payload,
+                headers={
+                    'accept': 'application/json',
+                    'content-type': 'application/json',
+                    'api-key': brevo_key,
+                },
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= resp.status < 300:
+                    return True, 'OTP sent'
+            return False, 'Email API rejected the delivery request.'
+        except urllib.error.HTTPError as e:
+            app.logger.warning('Brevo API HTTP error: %s', e.code)
+            if e.code in (401, 403):
+                return False, 'Brevo API key is invalid or sender email is not verified.'
+            return False, 'Email delivery service returned an error. Please verify sender settings.'
+        except Exception as e:
+            app.logger.warning('Brevo API error: %s', e)
+            return False, 'Unable to reach Brevo email API. Please try again later.'
+
+    if resend_key:
+        try:
+            from_addr = f'ShadowTrace SOC <{sender_email}>' if sender_email else 'ShadowTrace SOC <onboarding@resend.dev>'
+            payload = _json.dumps({
+                'from': from_addr,
+                'to': [to_email],
+                'subject': subject,
+                'html': html_body,
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                'https://api.resend.com/emails',
+                data=payload,
+                headers={
+                    'Authorization': f'Bearer {resend_key}',
+                    'Content-Type': 'application/json',
+                },
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= resp.status < 300:
+                    return True, 'OTP sent'
+            return False, 'Email API rejected the delivery request.'
+        except urllib.error.HTTPError as e:
+            app.logger.warning('Resend API HTTP error: %s', e.code)
+            return False, 'Resend API key or sender address error.'
+        except Exception as e:
+            app.logger.warning('Resend API error: %s', e)
+            return False, 'Unable to reach Resend email API. Please try again later.'
+
+    if not sender_email:
+        return False, 'SMTP_EMAIL is not configured in .env.'
+    if not app_password:
+        return False, 'SMTP_APP_PASSWORD is not configured in .env.'
+
+    msg = MIMEMultipart('alternative')
+    msg['Subject'] = subject
+    msg['From'] = f'ShadowTrace SOC Security <{sender_email}>'
+    msg['To'] = to_email
     msg.attach(MIMEText(html_body, 'html'))
 
     import ssl
