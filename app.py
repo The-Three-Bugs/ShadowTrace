@@ -726,8 +726,8 @@ def validate_password_policy(password):
         return False, "Password must be at least 8 characters long."
     if len(password) > 128:
         return False, "Password must not exceed 128 characters."
-    if not re.search(r'[A-Z]', password) or not re.search(r'[a-z]', password) or not re.search(r'\d', password) or not re.search(r'[^A-Za-z0-9]', password):
-        return False, "Password must include uppercase, lowercase, a number, and a special character."
+    if not re.search(r'[A-Z]', password) or not re.search(r'[a-z]', password) or not re.search(r'[^A-Za-z0-9]', password):
+        return False, "Password must be at least 8 characters and include an uppercase letter, a lowercase letter, and a special character."
     return True, ""
 
 @app.route('/api/auth/change-password', methods=['POST'])
@@ -1474,6 +1474,7 @@ def get_stats():
     if not run:
         conn.close()
         return jsonify({
+            'has_data': False,
             'total_events': 0,
             'suspicious_events': 0,
             'critical_alerts': 0,
@@ -1519,6 +1520,7 @@ def get_stats():
     conn.close()
     
     return jsonify({
+        'has_data': total_events > 0,
         'total_events': total_events,
         'suspicious_events': suspicious_events,
         'critical_alerts': critical_alerts,
@@ -2889,18 +2891,20 @@ def get_activity(run_id):
         query += ' AND action_type = ?'
         params.append(action_type)
     if date_from:
+        date_from_val = f'{date_from} 00:00:00' if len(date_from) == 10 else date_from
         query += ' AND timestamp >= ?'
-        params.append(date_from)
+        params.append(date_from_val)
     if date_to:
+        date_to_val = f'{date_to} 23:59:59' if len(date_to) == 10 else date_to
         query += ' AND timestamp <= ?'
-        params.append(date_to)
+        params.append(date_to_val)
 
-    query += ' ORDER BY timestamp DESC'
+    query += ' ORDER BY timestamp DESC, id DESC'
     cursor.execute(query, params)
     rows = cursor.fetchall()
     conn.close()
 
-    return jsonify({'ok': True, 'data': [dict(r) for r in rows]})
+    return jsonify({'ok': True, 'total': len(rows), 'data': [dict(r) for r in rows]})
 
 
 # TASK 6 — Audit Trail: Get all activity (all runs)
@@ -2920,17 +2924,19 @@ def get_all_activity():
         query += ' AND action_type = ?'
         params.append(action_type)
     if date_from:
+        date_from_val = f'{date_from} 00:00:00' if len(date_from) == 10 else date_from
         query += ' AND timestamp >= ?'
-        params.append(date_from)
+        params.append(date_from_val)
     if date_to:
+        date_to_val = f'{date_to} 23:59:59' if len(date_to) == 10 else date_to
         query += ' AND timestamp <= ?'
-        params.append(date_to)
+        params.append(date_to_val)
 
-    query += ' ORDER BY timestamp DESC LIMIT 100'
+    query += ' ORDER BY timestamp DESC, id DESC'
     cursor.execute(query, params)
     rows = cursor.fetchall()
     conn.close()
-    return jsonify({'ok': True, 'data': [dict(r) for r in rows]})
+    return jsonify({'ok': True, 'total': len(rows), 'data': [dict(r) for r in rows]})
 
 
 # ─────────────────────────────────────────────────────────

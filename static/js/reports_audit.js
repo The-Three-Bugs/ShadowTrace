@@ -201,6 +201,15 @@
     window.location.href = `/api/investigations/${id}/exports/${type}`;
   }
 
+  function getAuditBadgeClass(actionType) {
+    const t = String(actionType || '').toUpperCase();
+    if (t.includes('REPORT')) return 'violet';
+    if (t.includes('EVIDENCE_UPLOADED') || t.includes('INTEGRITY')) return 'emerald';
+    if (t.includes('EXPORT')) return 'amber';
+    if (t.includes('BACKUP') || t.includes('DELETE') || t.includes('FAIL')) return 'rose';
+    return '';
+  }
+
   async function loadAuditTrail() {
     const actionType = document.getElementById('auditActionFilter')?.value || '';
     const dateFrom = document.getElementById('auditDateFrom')?.value || '';
@@ -210,27 +219,54 @@
     if (dateFrom) params.append('date_from', dateFrom);
     if (dateTo) params.append('date_to', dateTo);
 
-    const tbody = document.getElementById('auditTableBody');
-    if (!tbody) return;
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:24px;"><span class="st-inline-loader"><span class="st-spinner cyan"></span> Loading activity…</span></td></tr>';
+    const grid = document.getElementById('auditGrid');
+    const countBadge = document.getElementById('auditCountBadge');
+    const countLabel = document.getElementById('auditCountLabel');
+    if (!grid) return;
+
+    grid.innerHTML = '<div class="audit-grid-empty"><span class="st-inline-loader"><span class="st-spinner cyan"></span> Loading audit records…</span></div>';
     try {
       const res = await fetch('/api/activity?' + params.toString());
       const json = await res.json();
-      if (!res.ok || !json.ok || !json.data || !json.data.length) {
-        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:30px;">No activity records found.</td></tr>';
+      const rows = (res.ok && json.ok && Array.isArray(json.data)) ? json.data : [];
+      const hasFilter = Boolean(actionType || dateFrom || dateTo);
+
+      if (countBadge) countBadge.textContent = `${rows.length} Record${rows.length === 1 ? '' : 's'}`;
+      if (countLabel) {
+        countLabel.textContent = hasFilter
+          ? `Showing ${rows.length} filtered audit record${rows.length === 1 ? '' : 's'}`
+          : `Showing all ${rows.length} audit record${rows.length === 1 ? '' : 's'}`;
+      }
+
+      if (!rows.length) {
+        grid.innerHTML = `<div class="audit-grid-empty">${hasFilter ? 'No audit records match the selected filters.' : 'No audit records found yet.'}</div>`;
         return;
       }
-      tbody.innerHTML = json.data.map((row, i) => `
-        <tr>
-          <td>${i + 1}</td>
-          <td>${esc(row.timestamp || '—')}</td>
-          <td><span class="sev-badge sev-medium" style="font-size:11px;">${esc(row.action_type || '—')}</span></td>
-          <td>${esc(row.description || '—')}</td>
-          <td>${esc(row.related_record_type || '—')}</td>
-          <td>${esc(row.related_record_id ?? '—')}</td>
-        </tr>`).join('');
+
+      grid.innerHTML = rows.map((row, i) => {
+        const badgeCls = getAuditBadgeClass(row.action_type);
+        const recType = row.related_record_type || 'system';
+        const recId = row.related_record_id !== null && row.related_record_id !== undefined ? `#${row.related_record_id}` : '—';
+        const runMeta = row.run_id ? `<span class="audit-meta-pill">Run #${esc(row.run_id)}</span>` : '';
+        return `
+          <div class="audit-card">
+            <div class="audit-card-head">
+              <span class="audit-index">#${i + 1}</span>
+              <span class="audit-action-badge ${badgeCls}">${esc(row.action_type || 'EVENT')}</span>
+            </div>
+            <div class="audit-card-desc">${esc(row.description || '—')}</div>
+            <div class="audit-card-meta">
+              <span>${esc(row.timestamp || '—')}</span>
+              <span style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${runMeta}
+                <span class="audit-meta-pill">${esc(recType)} · ${esc(recId)}</span>
+              </span>
+            </div>
+          </div>`;
+      }).join('');
     } catch (e) {
-      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:#ef4444;padding:20px;">Error loading activity: ${esc(e.message || e)}</td></tr>`;
+      if (countBadge) countBadge.textContent = 'Error';
+      grid.innerHTML = `<div class="audit-grid-empty" style="color:#ef4444;">Error loading activity: ${esc(e.message || e)}</div>`;
     }
   }
 
@@ -260,6 +296,9 @@
     document.getElementById('exportFindingsCsvBtn')?.addEventListener('click', () => exportCSV('findings'));
     document.getElementById('exportEvidenceCsvBtn')?.addEventListener('click', () => exportCSV('evidence'));
     document.getElementById('auditFilterBtn')?.addEventListener('click', loadAuditTrail);
+    document.getElementById('auditActionFilter')?.addEventListener('change', loadAuditTrail);
+    document.getElementById('auditDateFrom')?.addEventListener('change', loadAuditTrail);
+    document.getElementById('auditDateTo')?.addEventListener('change', loadAuditTrail);
     document.getElementById('auditResetBtn')?.addEventListener('click', () => {
       const a = document.getElementById('auditActionFilter');
       const f = document.getElementById('auditDateFrom');
