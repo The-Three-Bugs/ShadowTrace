@@ -58,19 +58,28 @@
     return el ? parseInt(el.value, 10) || 1 : 1;
   }
 
-  async function populateReportRuns() {
+  async function populateReportRuns(force = false) {
     const select = document.getElementById('reportRunId');
     if (!select) return;
-    try {
-      const res = await fetch('/api/runs');
-      if (!res.ok) return;
-      const json = await res.json();
-      if (json.ok && json.data && json.data.length > 0) {
+    const render = (json) => {
+      if (json && json.ok && json.data && json.data.length > 0) {
         select.innerHTML = json.data.map((r) => `
           <option value="${parseInt(r.id, 10) || 0}">Run #${parseInt(r.id, 10) || 0} · ${esc(r.filename)} (${esc(r.status)})</option>
         `).join('');
       } else {
         select.innerHTML = '<option value="0">No runs available (Load dataset first)</option>';
+      }
+    };
+    try {
+      if (window.stCache) {
+        await window.stCache.swr('runs:all', async () => {
+          const res = await fetch('/api/runs');
+          return res.ok ? res.json() : { ok: false, data: [] };
+        }, { ttlMs: 180000, force, onData: render });
+      } else {
+        const res = await fetch('/api/runs');
+        if (!res.ok) return;
+        render(await res.json());
       }
     } catch (e) {
       console.warn('Could not populate runs:', e);
@@ -210,7 +219,7 @@
     return '';
   }
 
-  async function loadAuditTrail() {
+  async function loadAuditTrail(force = false) {
     const actionType = document.getElementById('auditActionFilter')?.value || '';
     const dateFrom = document.getElementById('auditDateFrom')?.value || '';
     const dateTo = document.getElementById('auditDateTo')?.value || '';
@@ -224,13 +233,17 @@
     const countLabel = document.getElementById('auditCountLabel');
     if (!grid) return;
 
-    grid.innerHTML = '<div class="audit-grid-empty"><span class="st-inline-loader"><span class="st-spinner cyan"></span> Loading audit records…</span></div>';
-    try {
-      const res = await fetch('/api/activity?' + params.toString());
-      const json = await res.json();
-      const rows = (res.ok && json.ok && Array.isArray(json.data)) ? json.data : [];
-      const hasFilter = Boolean(actionType || dateFrom || dateTo);
+    const cacheKey = `audit:${params.toString() || 'all'}`;
+    const hasFilter = Boolean(actionType || dateFrom || dateTo);
 
+    if (!window.stCache || !window.stCache.get(cacheKey)) {
+      grid.innerHTML = window.stSkeletonAuditCards
+        ? window.stSkeletonAuditCards(6)
+        : '<div class="audit-grid-empty">Loading audit records…</div>';
+    }
+
+    const renderAudit = (json) => {
+      const rows = (json && json.ok && Array.isArray(json.data)) ? json.data : [];
       if (countBadge) countBadge.textContent = `${rows.length} Record${rows.length === 1 ? '' : 's'}`;
       if (countLabel) {
         countLabel.textContent = hasFilter
@@ -264,6 +277,18 @@
             </div>
           </div>`;
       }).join('');
+    };
+
+    try {
+      const fetcher = async () => {
+        const res = await fetch('/api/activity?' + params.toString());
+        return res.json();
+      };
+      if (window.stCache) {
+        await window.stCache.swr(cacheKey, fetcher, { ttlMs: 60000, force, onData: renderAudit });
+      } else {
+        renderAudit(await fetcher());
+      }
     } catch (e) {
       if (countBadge) countBadge.textContent = 'Error';
       grid.innerHTML = `<div class="audit-grid-empty" style="color:#ef4444;">Error loading activity: ${esc(e.message || e)}</div>`;
@@ -295,7 +320,6 @@
     document.getElementById('exportEventsCsvBtn')?.addEventListener('click', () => exportCSV('events'));
     document.getElementById('exportFindingsCsvBtn')?.addEventListener('click', () => exportCSV('findings'));
     document.getElementById('exportEvidenceCsvBtn')?.addEventListener('click', () => exportCSV('evidence'));
-    document.getElementById('auditFilterBtn')?.addEventListener('click', loadAuditTrail);
     document.getElementById('auditActionFilter')?.addEventListener('change', loadAuditTrail);
     document.getElementById('auditDateFrom')?.addEventListener('change', loadAuditTrail);
     document.getElementById('auditDateTo')?.addEventListener('change', loadAuditTrail);

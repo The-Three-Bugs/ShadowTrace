@@ -37,6 +37,113 @@ window.setCsrfToken = (tok) => {
   };
 })();
 
+/* ===================== CLIENT-SIDE SWR CACHE & SKELETONS ===================== */
+(function initPerfLayer() {
+  const mem = new Map();
+  const inFlight = new Map();
+  const SS_PREFIX = 'st_cache:';
+
+  function readStorage(key) {
+    try {
+      const raw = sessionStorage.getItem(SS_PREFIX + key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.exp > Date.now()) return parsed;
+      sessionStorage.removeItem(SS_PREFIX + key);
+    } catch (_) {}
+    return null;
+  }
+
+  function writeStorage(key, entry) {
+    try {
+      sessionStorage.setItem(SS_PREFIX + key, JSON.stringify(entry));
+    } catch (_) {}
+  }
+
+  const stCache = {
+    get(key) {
+      const m = mem.get(key);
+      if (m && m.exp > Date.now()) return m.data;
+      if (m) mem.delete(key);
+      const s = readStorage(key);
+      if (s) {
+        mem.set(key, s);
+        return s.data;
+      }
+      return null;
+    },
+    set(key, data, ttlMs = 60000) {
+      const entry = { data, exp: Date.now() + ttlMs, ts: Date.now() };
+      mem.set(key, entry);
+      writeStorage(key, entry);
+      return data;
+    },
+    invalidate(prefix = '') {
+      for (const k of Array.from(mem.keys())) {
+        if (!prefix || k.startsWith(prefix)) mem.delete(k);
+      }
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const sk = sessionStorage.key(i);
+          if (sk && sk.startsWith(SS_PREFIX + prefix)) sessionStorage.removeItem(sk);
+        }
+      } catch (_) {}
+    },
+    async swr(key, fetcher, { ttlMs = 60000, onData, force = false } = {}) {
+      const cached = !force ? this.get(key) : null;
+      if (cached !== null && typeof onData === 'function') {
+        onData(cached, true);
+      }
+      let p = inFlight.get(key);
+      if (!p) {
+        p = Promise.resolve()
+          .then(fetcher)
+          .then((fresh) => {
+            if (fresh !== undefined && fresh !== null) {
+              this.set(key, fresh, ttlMs);
+            }
+            return fresh;
+          })
+          .finally(() => {
+            inFlight.delete(key);
+          });
+        inFlight.set(key, p);
+      }
+      const fresh = await p;
+      if (typeof onData === 'function' && fresh !== undefined && fresh !== null) {
+        onData(fresh, false);
+      }
+      return fresh;
+    }
+  };
+
+  window.stCache = stCache;
+  window.stSkeletonRows = (cols = 5, count = 5) => {
+    const widths = ['65%', '82%', '54%', '74%', '46%', '68%', '58%', '70%', '50%'];
+    return Array.from({ length: count }).map((_, r) => `
+      <tr class="st-skel-row">
+        ${Array.from({ length: cols }).map((__, c) => {
+          const w = widths[(r + c) % widths.length];
+          return `<td><div class="st-skel st-skel-cell" style="width:${w};"></div></td>`;
+        }).join('')}
+      </tr>`).join('');
+  };
+  window.stSkeletonAuditCards = (count = 6) =>
+    Array.from({ length: count }).map(() => `
+      <div class="st-skel-audit-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <div class="st-skel st-skel-line" style="width:36px;"></div>
+          <div class="st-skel st-skel-line" style="width:110px;height:20px;border-radius:999px;"></div>
+        </div>
+        <div class="st-skel st-skel-line" style="width:92%;"></div>
+        <div class="st-skel st-skel-line" style="width:68%;"></div>
+        <div style="display:flex;justify-content:space-between;margin-top:auto;padding-top:8px;border-top:1px solid rgba(255,255,255,0.05);">
+          <div class="st-skel st-skel-line" style="width:120px;height:10px;"></div>
+          <div class="st-skel st-skel-line" style="width:85px;height:18px;"></div>
+        </div>
+      </div>`).join('');
+})();
+
 /* ===================== UTILITIES ===================== */
 const $ = (id) => document.getElementById(id);
 
@@ -283,55 +390,67 @@ const api = {
 /* ===================== INVESTIGATIONS & EVIDENCE ===================== */
 let currentInvestigationId = null;
 
-async function loadInvestigations() {
+async function loadInvestigations(force = false) {
   const search = $('invSearchInput') ? $('invSearchInput').value : '';
   const status = $('invStatusFilter') ? $('invStatusFilter').value : 'All';
-  try {
-    const res = await api.getInvestigations(search, status);
-    if (res.ok) {
-      const invs = res.data.investigations;
-      const tbody = $('investigationsTableBody');
-      if (!tbody) return;
-      
-      if ($('invCountLabel')) {
-        $('invCountLabel').textContent = `${invs.length} total investigations`;
-      }
-      if ($('navInvBadge')) {
-        const openInvs = invs.filter((inv) => !['Completed', 'Closed', 'Resolved'].includes(inv.status)).length;
-        $('navInvBadge').textContent = openInvs;
-        $('navInvBadge').dataset.zero = openInvs === 0;
-      }
-      
-      if (invs.length === 0) {
-        tbody.innerHTML = `<tr class="empty-row"><td colspan="7">No investigations found. Create one to begin.</td></tr>`;
-        return;
-      }
-      
-      tbody.innerHTML = invs.map(inv => `
-        <tr class="clickable-row" data-id="${inv.id}" style="cursor: pointer;">
-          <td><strong style="color: #22d3ee;">${escapeHtml(inv.investigation_uid)}</strong></td>
-          <td>${escapeHtml(inv.title)}</td>
-          <td><span class="status-pill status-${inv.status.toLowerCase().replace(/\s+/g, '-')}">${escapeHtml(inv.status)}</span></td>
-          <td style="font-size: 12px; color: #8a99ad;">${escapeHtml(inv.created_at)}</td>
-          <td><span style="background: rgba(34,211,238,0.1); color: #22d3ee; padding: 2px 8px; border-radius: 4px; font-weight: 500;">${inv.evidence_count} files</span></td>
-          <td><span style="background: rgba(239,68,68,0.1); color: #f87171; padding: 2px 8px; border-radius: 4px; font-weight: 500;">${inv.findings_count} findings</span></td>
-          <td>
-            <button class="btn ghost sm view-inv-btn" data-id="${inv.id}" style="padding: 4px 10px; font-size: 12px;">
-              <i data-lucide="eye" style="width:14px;height:14px;"></i> Inspect
-            </button>
-          </td>
-        </tr>
-      `).join('');
-      lucide.createIcons();
-      
-      tbody.querySelectorAll('.clickable-row, .view-inv-btn').forEach(el => {
-        el.addEventListener('click', (e) => {
-          e.stopPropagation();
-          const id = el.dataset.id || el.closest('tr').dataset.id;
-          loadInvestigationDetails(id);
-        });
-      });
+  const tbody = $('investigationsTableBody');
+  if (!tbody) return;
+
+  const cacheKey = `investigations:${status}:${search}`;
+  if (!window.stCache.get(cacheKey)) {
+    tbody.innerHTML = window.stSkeletonRows(7, 5);
+  }
+
+  const renderInvs = (res) => {
+    if (!res || !res.ok) return;
+    const invs = res.data.investigations || [];
+
+    if ($('invCountLabel')) {
+      $('invCountLabel').textContent = `${invs.length} total investigations`;
     }
+    if ($('navInvBadge')) {
+      const openInvs = invs.filter((inv) => !['Completed', 'Closed', 'Resolved'].includes(inv.status)).length;
+      $('navInvBadge').textContent = openInvs;
+      $('navInvBadge').dataset.zero = openInvs === 0;
+    }
+
+    if (invs.length === 0) {
+      tbody.innerHTML = `<tr class="empty-row"><td colspan="7">No investigations found. Create one to begin.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = invs.map(inv => `
+      <tr class="clickable-row" data-id="${inv.id}" style="cursor: pointer;">
+        <td><strong style="color: #22d3ee;">${escapeHtml(inv.investigation_uid)}</strong></td>
+        <td>${escapeHtml(inv.title)}</td>
+        <td><span class="status-pill status-${inv.status.toLowerCase().replace(/\s+/g, '-')}">${escapeHtml(inv.status)}</span></td>
+        <td style="font-size: 12px; color: #8a99ad;">${escapeHtml(inv.created_at)}</td>
+        <td><span style="background: rgba(34,211,238,0.1); color: #22d3ee; padding: 2px 8px; border-radius: 4px; font-weight: 500;">${inv.evidence_count} files</span></td>
+        <td><span style="background: rgba(239,68,68,0.1); color: #f87171; padding: 2px 8px; border-radius: 4px; font-weight: 500;">${inv.findings_count} findings</span></td>
+        <td>
+          <button class="btn ghost sm view-inv-btn" data-id="${inv.id}" style="padding: 4px 10px; font-size: 12px;">
+            <i data-lucide="eye" style="width:14px;height:14px;"></i> Inspect
+          </button>
+        </td>
+      </tr>
+    `).join('');
+    lucide.createIcons();
+
+    tbody.querySelectorAll('.clickable-row, .view-inv-btn').forEach(el => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const id = el.dataset.id || el.closest('tr').dataset.id;
+        loadInvestigationDetails(id);
+      });
+    });
+  };
+
+  try {
+    await window.stCache.swr(cacheKey, () => api.getInvestigations(search, status), {
+      ttlMs: 120000,
+      force,
+      onData: renderInvs
+    });
   } catch (err) {
     console.error(err);
     toast('error', 'Error', 'Failed to load investigations.');
@@ -429,17 +548,41 @@ function bindInvestigations() {
         toast('error', 'Validation Error', 'Investigation title is required.');
         return;
       }
+
+      // Optimistic UI: close modal & prepend row immediately before server responds
+      modal.classList.remove('active');
+      const tbody = $('investigationsTableBody');
+      const prevHtml = tbody ? tbody.innerHTML : '';
+      const tempRowId = `opt-inv-${Date.now()}`;
+      if (tbody) {
+        if (tbody.querySelector('.empty-row')) tbody.innerHTML = '';
+        const optRow = document.createElement('tr');
+        optRow.id = tempRowId;
+        optRow.className = 'st-optimistic-row';
+        optRow.innerHTML = `
+          <td><strong style="color: #22d3ee;">INV-SYNC…</strong></td>
+          <td>${escapeHtml(title)}</td>
+          <td><span class="status-pill status-${status.toLowerCase().replace(/\s+/g, '-')}">${escapeHtml(status)}</span></td>
+          <td style="font-size: 12px; color: #8a99ad;">Just now</td>
+          <td><span style="background: rgba(34,211,238,0.1); color: #22d3ee; padding: 2px 8px; border-radius: 4px; font-weight: 500;">0 files</span></td>
+          <td><span style="background: rgba(239,68,68,0.1); color: #f87171; padding: 2px 8px; border-radius: 4px; font-weight: 500;">0 findings</span></td>
+          <td style="font-size:11.5px;color:var(--txt-2);">Saving…</td>
+        `;
+        tbody.prepend(optRow);
+      }
+
       try {
-        setLoader(true);
         const res = await api.createInvestigation({ title, description, status });
-        setLoader(false);
         if (res.ok) {
-          modal.classList.remove('active');
+          window.stCache.invalidate('investigations:');
           toast('success', 'Success', 'Investigation created successfully.');
-          loadInvestigations();
+          loadInvestigations(true);
+        } else {
+          if (tbody) tbody.innerHTML = prevHtml;
+          toast('error', 'Error', res.error?.message || 'Failed to create investigation.');
         }
       } catch (err) {
-        setLoader(false);
+        if (tbody) tbody.innerHTML = prevHtml;
         toast('error', 'Error', err.message || 'Failed to create investigation.');
       }
     });
@@ -459,17 +602,23 @@ function bindInvestigations() {
   if (updateStatusBtn) {
     updateStatusBtn.addEventListener('click', async () => {
       if (!currentInvestigationId) return;
-      const status = $('detInvStatusSelect').value;
+      const statusEl = $('detInvStatusSelect');
+      const status = statusEl.value;
+      const prevUpdated = $('detInvUpdated')?.textContent || '';
+      // Optimistic UI: reflect update immediately without full-screen blocking loader
+      if ($('detInvUpdated')) $('detInvUpdated').textContent = 'Just now';
+      toast('success', 'Updated', `Status set to ${status}.`);
       try {
-        setLoader(true);
         const res = await api.updateInvestigation(currentInvestigationId, { status });
-        setLoader(false);
         if (res.ok) {
-          toast('success', 'Updated', 'Investigation status updated successfully.');
+          window.stCache.invalidate('investigations:');
           loadInvestigationDetails(currentInvestigationId);
+        } else {
+          if ($('detInvUpdated')) $('detInvUpdated').textContent = prevUpdated;
+          toast('error', 'Error', res.error?.message || 'Failed to update status.');
         }
       } catch (err) {
-        setLoader(false);
+        if ($('detInvUpdated')) $('detInvUpdated').textContent = prevUpdated;
         toast('error', 'Error', err.message || 'Failed to update status.');
       }
     });
@@ -672,12 +821,21 @@ function sevBadge(sev) {
   return `<span class="sev ${safe}">${safe}</span>`;
 }
 
-async function loadStats() {
-  try {
-    const s = await api.stats();
+async function loadStats(force = false) {
+  const statsSection = $('dashboardStatsSection');
+  const emptyState = $('dashboardEmptyState');
+  const skel = $('dashboardSkeleton');
+  const cacheKey = `stats:${state.currentRunId || 'latest'}`;
+
+  if (!window.stCache.get(cacheKey) && skel) {
+    skel.style.display = 'block';
+    if (statsSection) statsSection.style.display = 'none';
+    if (emptyState) emptyState.style.display = 'none';
+  }
+
+  const renderStats = (s) => {
+    if (skel) skel.style.display = 'none';
     const hasData = Boolean(s && (s.has_data === true || (s.total_events || 0) > 0));
-    const statsSection = $('dashboardStatsSection');
-    const emptyState = $('dashboardEmptyState');
 
     if (!hasData) {
       if (statsSection) statsSection.style.display = 'none';
@@ -721,16 +879,29 @@ async function loadStats() {
         </tr>`).join('');
     }
     lucide.createIcons();
+  };
+
+  try {
+    await window.stCache.swr(cacheKey, () => api.stats(), {
+      ttlMs: 120000,
+      force,
+      onData: renderStats
+    });
   } catch (e) {
+    if (skel) skel.style.display = 'none';
     console.error(e);
   }
 }
 
 /* ===================== LOG ANALYZER ===================== */
-async function loadLogs() {
-  try {
-    const data = await api.logs();
-    const tbody = $('logsBody');
+async function loadLogs(force = false) {
+  const tbody = $('logsBody');
+  const cacheKey = `logs:${state.currentRunId || 'latest'}:${state.page}:${state.logSeverity}:${state.logSearch}`;
+  if (tbody && !window.stCache.get(cacheKey)) {
+    tbody.innerHTML = window.stSkeletonRows(7, 6);
+  }
+
+  const renderLogs = (data) => {
     const rows = data.logs || [];
     $('logCountLabel').textContent = `${data.total || 0} records`;
 
@@ -753,6 +924,14 @@ async function loadLogs() {
     $('pageInfo').textContent = `Page ${state.page} of ${totalPages}`;
     $('prevPage').disabled = state.page <= 1;
     $('nextPage').disabled = state.page >= totalPages;
+  };
+
+  try {
+    await window.stCache.swr(cacheKey, () => api.logs(), {
+      ttlMs: 90000,
+      force,
+      onData: renderLogs
+    });
   } catch (e) {
     console.error(e);
   }
@@ -788,11 +967,9 @@ async function runUpload(file) {
     showRunStats(res.stats);
     toast('success', 'Analysis Complete', `Processed ${res.stats.valid} valid records · ${res.stats.suspicious} suspicious events flagged.`);
     state.currentRunId = null; // show newly uploaded run
-    await loadUploadHistory();
-    await loadStats();
-    await loadLogs();
-    await loadThreats();
-    if (typeof window.populateReportRuns === 'function') window.populateReportRuns();
+    window.stCache.invalidate('');
+    await Promise.all([loadUploadHistory(true), loadStats(true), loadLogs(true), loadThreats(true)]);
+    if (typeof window.populateReportRuns === 'function') window.populateReportRuns(true);
     setPipeline(5, 'Done.');
     switchView('analyzer');
   } catch (e) {
@@ -1070,11 +1247,9 @@ async function runSample() {
 
     showRunStats(res.stats);
     state.currentRunId = null;
-    await loadUploadHistory();
-    await loadStats();
-    await loadLogs();
-    await loadThreats();
-    if (typeof window.populateReportRuns === 'function') window.populateReportRuns();
+    window.stCache.invalidate('');
+    await Promise.all([loadUploadHistory(true), loadStats(true), loadLogs(true), loadThreats(true)]);
+    if (typeof window.populateReportRuns === 'function') window.populateReportRuns(true);
     setPipeline(5, 'Done.');
 
     overlay.querySelector('#simCloseBtn').addEventListener('click', () => {
@@ -1143,14 +1318,18 @@ function bindUploader() {
 let selectedHistoryRunId = null;
 let historyRunsCache = [];
 
-async function loadUploadHistory() {
+async function loadUploadHistory(force = false) {
   const tbody = $('uploadHistoryBody');
   const loadBtn = $('loadPreviousFileBtn');
   const selectedBar = $('historySelectedBar');
   if (!tbody) return;
 
-  try {
-    const res = await api.runs();
+  const cacheKey = 'runs:all';
+  if (!window.stCache.get(cacheKey)) {
+    tbody.innerHTML = window.stSkeletonRows(5, 4);
+  }
+
+  const renderRuns = (res) => {
     const runs = (res && res.data) ? res.data : [];
     historyRunsCache = runs;
 
@@ -1165,7 +1344,6 @@ async function loadUploadHistory() {
     tbody.innerHTML = runs.map((r) => {
       const isSelected = selectedHistoryRunId === r.id;
       const isCurrentActive = state.currentRunId ? state.currentRunId === r.id : false;
-      const statusClass = (r.status || 'Completed').toLowerCase();
       return `
         <tr class="history-row ${isSelected ? 'selected' : ''}" data-run-id="${r.id}">
           <td style="text-align: center;">
@@ -1194,6 +1372,14 @@ async function loadUploadHistory() {
 
     if (window.lucide) lucide.createIcons();
     updateHistorySelectionUI();
+  };
+
+  try {
+    await window.stCache.swr(cacheKey, () => api.runs(), {
+      ttlMs: 180000,
+      force,
+      onData: renderRuns
+    });
   } catch (err) {
     console.warn('Failed to load upload history:', err);
     tbody.innerHTML = `<tr class="empty-row"><td colspan="5">Failed to load upload history.</td></tr>`;
@@ -1315,16 +1501,20 @@ function bindHistoryGrid() {
 }
 
 /* ===================== THREATS ===================== */
-async function loadThreats() {
-  try {
-    const p = new URLSearchParams({
-      search: state.threatSearch,
-      severity: state.threatSeverity
-    });
-    if (state.currentRunId) p.set('run_id', state.currentRunId);
-    const res = await fetch(`/api/investigations/1/findings?${p}`);
-    const data = await res.json();
-    const tbody = $('threatsBody');
+async function loadThreats(force = false) {
+  const tbody = $('threatsBody');
+  const p = new URLSearchParams({
+    search: state.threatSearch,
+    severity: state.threatSeverity
+  });
+  if (state.currentRunId) p.set('run_id', state.currentRunId);
+  const cacheKey = `threats:${p.toString()}`;
+
+  if (tbody && !window.stCache.get(cacheKey)) {
+    tbody.innerHTML = window.stSkeletonRows(9, 5);
+  }
+
+  const renderThreats = (data) => {
     const rows = data.data || [];
     $('threatCountLabel').textContent = `${rows.length} findings`;
     const openCount = rows.filter((r) => !['Resolved', 'Completed', 'Closed', 'False Positive'].includes(r.status)).length;
@@ -1354,13 +1544,20 @@ async function loadThreats() {
           <td style="color:var(--txt-0);font-weight:500;">${escapeHtml(r.rule_name || r.rule_id || '—')}</td>
           <td>${sevBadge(r.severity)}</td>
           <td style="color:var(--txt-2);font-size:12px;line-height:1.4;" class="threat-evidence-cell">${escapeHtml(r.description || '—')}</td>
-          <td><span class="sev Informational" style="color:#a78bfa;">${escapeHtml(r.status || 'New')}</span></td>
+          <td><span class="sev Informational finding-status-badge" style="color:#a78bfa;">${escapeHtml(r.status || 'New')}</span></td>
         </tr>`;
       }).join('');
       tbody.querySelectorAll('tr[data-finding-id]').forEach((rowEl) => {
         rowEl.addEventListener('click', () => openFindingModal(parseInt(rowEl.dataset.findingId, 10)));
       });
     }
+  };
+
+  try {
+    await window.stCache.swr(cacheKey, async () => {
+      const res = await fetch(`/api/investigations/1/findings?${p}`);
+      return res.json();
+    }, { ttlMs: 90000, force, onData: renderThreats });
   } catch (e) {
     console.error(e);
   }
@@ -1434,17 +1631,25 @@ document.addEventListener('DOMContentLoaded', () => {
   if ($('modalStatusSelect')) {
     $('modalStatusSelect').addEventListener('change', async (e) => {
       if (!currentFindingId) return;
+      const newStatus = e.target.value;
+      const rowBadge = document.querySelector(`tr[data-finding-id="${currentFindingId}"] .finding-status-badge`);
+      const prevStatus = rowBadge ? rowBadge.textContent : '';
+      // Optimistic UI: update table status immediately before server responds
+      if (rowBadge) rowBadge.textContent = newStatus;
       try {
         const res = await fetch(`/api/findings/${currentFindingId}/status`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ status: e.target.value })
+          body: JSON.stringify({ status: newStatus })
         });
         const data = await res.json();
         if (!data.ok) throw new Error(data.error);
-        toast('success', 'Status Updated', `Finding #${currentFindingId} status updated to ${e.target.value}`);
-        loadThreats();
+        window.stCache.invalidate('threats:');
+        toast('success', 'Status Updated', `Finding #${currentFindingId} status updated to ${newStatus}`);
+        loadThreats(true);
       } catch (err) {
+        if (rowBadge && prevStatus) rowBadge.textContent = prevStatus;
+        e.target.value = prevStatus || e.target.value;
         toast('error', 'Update Failed', err.message);
       }
     });
@@ -1452,8 +1657,22 @@ document.addEventListener('DOMContentLoaded', () => {
   if ($('modalAddNoteBtn')) {
     $('modalAddNoteBtn').addEventListener('click', async () => {
       if (!currentFindingId) return;
-      const text = $('modalNoteInput').value.trim();
+      const noteInput = $('modalNoteInput');
+      const text = noteInput.value.trim();
       if (!text) return;
+
+      // Optimistic UI: append note & clear input immediately
+      const list = $('modalNotesList');
+      const prevListHtml = list ? list.innerHTML : '';
+      noteInput.value = '';
+      if (list) {
+        if (!list.querySelector('.note-item')) list.innerHTML = '';
+        const optNote = document.createElement('div');
+        optNote.className = 'note-item st-optimistic-row';
+        optNote.innerHTML = `<div class="note-date">Just now</div><div>${escapeHtml(text)}</div>`;
+        list.appendChild(optNote);
+      }
+
       try {
         const res = await fetch(`/api/findings/${currentFindingId}/notes`, {
           method: 'POST',
@@ -1462,11 +1681,12 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         const data = await res.json();
         if (!data.ok) throw new Error(data.error);
-        $('modalNoteInput').value = '';
+        window.stCache.invalidate('threats:');
         toast('success', 'Note Added', 'Investigation note saved successfully.');
         openFindingModal(currentFindingId);
-        loadThreats();
       } catch (err) {
+        if (list) list.innerHTML = prevListHtml;
+        noteInput.value = text;
         toast('error', 'Failed to Add Note', err.message);
       }
     });
@@ -1497,7 +1717,8 @@ function bindQuickActions() {
     if (icon) icon.classList.add('st-spin');
     btn.disabled = true;
     try {
-      await Promise.all([loadStats(), loadLogs(), loadThreats()]);
+      window.stCache.invalidate('');
+      await Promise.all([loadStats(true), loadLogs(true), loadThreats(true), loadUploadHistory(true)]);
       toast('info', 'Refreshed', 'Dashboard data reloaded.');
     } finally {
       if (icon) icon.classList.remove('st-spin');
@@ -2300,17 +2521,19 @@ function applyRbacUi(user) {
   });
 }
 
-async function loadRbacUsers() {
+async function loadRbacUsers(force = false) {
   const tbody = $('rbacUsersBody');
   if (!tbody) return;
-  tbody.innerHTML = '<tr class="empty-row"><td colspan="4"><span class="st-inline-loader"><span class="st-spinner cyan"></span> Loading users…</span></td></tr>';
-  try {
-    const res = await fetch('/api/users');
-    if (!res.ok) {
+  const cacheKey = 'rbac:users';
+  if (!window.stCache.get(cacheKey)) {
+    tbody.innerHTML = window.stSkeletonRows(4, 4);
+  }
+
+  const renderUsers = (json) => {
+    if (!json || !json.ok) {
       tbody.innerHTML = '<tr class="empty-row"><td colspan="4">Unable to load users (Admin access required).</td></tr>';
       return;
     }
-    const json = await res.json();
     const users = json.data || [];
     if (!users.length) {
       tbody.innerHTML = '<tr class="empty-row"><td colspan="4">No users found.</td></tr>';
@@ -2321,7 +2544,7 @@ async function loadRbacUsers() {
       const isSelf = currentActiveUser && currentActiveUser.id === u.id;
       const safeId = parseInt(u.id, 10) || 0;
       return `
-        <tr>
+        <tr data-user-row="${safeId}">
           <td class="mono">#${safeId}</td>
           <td style="font-weight:600;color:var(--txt-0);">
             ${escapeHtml(u.username)} ${isSelf ? '<span style="font-size:10px;color:var(--cyan);margin-left:4px;">(You)</span>' : ''}
@@ -2362,6 +2585,14 @@ async function loadRbacUsers() {
       });
     });
     if (window.lucide) lucide.createIcons();
+  };
+
+  try {
+    await window.stCache.swr(cacheKey, async () => {
+      const res = await fetch('/api/users');
+      if (!res.ok) return { ok: false, data: [] };
+      return res.json();
+    }, { ttlMs: 180000, force, onData: renderUsers });
   } catch (e) {
     console.error('Failed to load RBAC users:', e);
   }
@@ -2435,6 +2666,8 @@ function openEditSocUserModal(userId, username, email, role, isSelf) {
 }
 
 async function updateSocUserRole(userId, newRole) {
+  // Optimistic UI: confirm immediately, rollback on failure
+  toast('info', 'Role Updated', `Updating role to ${newRole}…`);
   try {
     const res = await fetch(`/api/users/${userId}`, {
       method: 'PATCH',
@@ -2443,14 +2676,16 @@ async function updateSocUserRole(userId, newRole) {
     });
     const json = await res.json();
     if (res.ok && json.ok) {
-      toast('success', 'Role Updated', `${json.data.username} is now ${newRole}.`);
-      loadRbacUsers();
+      window.stCache.invalidate('rbac:');
+      toast('success', 'Role Saved', `${json.data.username} is now ${newRole}.`);
+      loadRbacUsers(true);
     } else {
       toast('error', 'Update Failed', json.error?.message || 'Could not update role.');
-      loadRbacUsers();
+      loadRbacUsers(true);
     }
   } catch (e) {
     toast('error', 'Error', 'Failed to communicate with server.');
+    loadRbacUsers(true);
   }
 }
 
@@ -2494,16 +2729,23 @@ async function deleteSocUser(userId, username) {
     `Are you sure you want to revoke access and delete SOC user <strong style="color:#22d3ee;">${escapeHtml(username)}</strong>? This action cannot be undone.`,
     'Revoke & Delete',
     async () => {
+      // Optimistic UI: immediately fade/remove row before server responds
+      const row = document.querySelector(`tr[data-user-row="${userId}"]`);
+      if (row) row.classList.add('st-optimistic-removing');
       try {
         const res = await fetch(`/api/users/${userId}`, { method: 'DELETE' });
         const json = await res.json();
         if (res.ok && json.ok) {
+          if (row) row.remove();
+          window.stCache.invalidate('rbac:');
           toast('success', 'User Deleted', `Removed user ${username}.`);
-          loadRbacUsers();
+          loadRbacUsers(true);
         } else {
+          if (row) row.classList.remove('st-optimistic-removing');
           toast('error', 'Delete Failed', json.error?.message || 'Could not delete user.');
         }
       } catch (e) {
+        if (row) row.classList.remove('st-optimistic-removing');
         toast('error', 'Error', 'Failed to communicate with server.');
       }
     }
@@ -2590,6 +2832,23 @@ document.addEventListener('DOMContentLoaded', () => {
         toast('error', 'Weak Password', 'Password must be at least 8 characters and include an uppercase letter, a lowercase letter, and a special character.');
         return;
       }
+
+      // Optimistic UI: append new user row immediately before server responds
+      const tbody = $('rbacUsersBody');
+      const prevHtml = tbody ? tbody.innerHTML : '';
+      if (tbody) {
+        if (tbody.querySelector('.empty-row')) tbody.innerHTML = '';
+        const optRow = document.createElement('tr');
+        optRow.className = 'st-optimistic-row';
+        optRow.innerHTML = `
+          <td class="mono">#…</td>
+          <td style="font-weight:600;color:var(--txt-0);">${escapeHtml(username)}<div style="font-size:11px;color:var(--txt-2);font-weight:400;">${escapeHtml(email || 'No email')}</div></td>
+          <td><span class="status-pill status-open" style="font-size:11px;">${escapeHtml(role)}</span></td>
+          <td style="text-align:right;font-size:11.5px;color:var(--txt-2);">Saving…</td>
+        `;
+        tbody.appendChild(optRow);
+      }
+
       const btn = $('createSocUserBtn');
       setBtnLoading(btn, true, 'Adding…');
       try {
@@ -2600,14 +2859,17 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         const json = await res.json();
         if (res.ok && json.ok) {
+          window.stCache.invalidate('rbac:');
           toast('success', 'User Created', `Created ${username} (${role}).`);
           createUserForm.reset();
           updateCreateUserPwdRules();
-          loadRbacUsers();
+          loadRbacUsers(true);
         } else {
+          if (tbody) tbody.innerHTML = prevHtml;
           toast('error', 'Creation Failed', json.error?.message || 'Could not create user.');
         }
       } catch (err) {
+        if (tbody) tbody.innerHTML = prevHtml;
         toast('error', 'Error', 'Failed to communicate with server.');
       } finally {
         setBtnLoading(btn, false);

@@ -1,6 +1,7 @@
 import os
 import io
 import csv
+import gzip
 import re
 import html
 import uuid
@@ -118,6 +119,34 @@ def add_security_headers(response):
     )
     if os.environ.get('FLASK_ENV', '').lower() == 'production':
         response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+
+    # Browser caching for static assets (rarely changed media cached longer)
+    path = request.path or ''
+    if path.startswith('/static/'):
+        if path.endswith(('.png', '.jpg', '.jpeg', '.webp', '.svg', '.mp4', '.woff2', '.ico')):
+            response.headers['Cache-Control'] = 'public, max-age=604800'
+        else:
+            response.headers['Cache-Control'] = 'public, max-age=300, must-revalidate'
+    elif path.startswith('/api/'):
+        response.headers.setdefault('Cache-Control', 'no-store')
+
+    # Gzip compression for JSON/HTML/CSS/JS payloads > 1KB
+    if (
+        not response.direct_passthrough
+        and response.status_code == 200
+        and 'gzip' in (request.headers.get('Accept-Encoding', '')).lower()
+        and 'Content-Encoding' not in response.headers
+    ):
+        ctype = (response.content_type or '').lower()
+        if any(t in ctype for t in ('application/json', 'text/html', 'text/css', 'javascript')):
+            raw = response.get_data()
+            if len(raw) > 1024:
+                compressed = gzip.compress(raw, compresslevel=5)
+                response.set_data(compressed)
+                response.headers['Content-Encoding'] = 'gzip'
+                response.headers['Content-Length'] = str(len(compressed))
+                response.headers.add('Vary', 'Accept-Encoding')
+
     return response
 
 # Secure Session Configuration & Environment Variable Validation (ST-BB-005)
