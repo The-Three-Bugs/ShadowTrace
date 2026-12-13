@@ -7,6 +7,7 @@ import html
 import uuid
 import time
 import hashlib
+import hmac
 import secrets
 from functools import wraps
 from datetime import datetime, timedelta
@@ -14,6 +15,7 @@ from urllib.parse import quote, unquote, urlparse
 from flask import Flask, render_template, request, jsonify, send_file, Response, session, g
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
 from database import init_db, get_db_connection
 from csv_processor import process_csv_content
 from detector import analyze_records
@@ -28,6 +30,10 @@ app = Flask(__name__)
 cfg = get_config()
 app.config.from_object(cfg)
 app.config['MAX_CONTENT_LENGTH'] = cfg.MAX_CONTENT_LENGTH
+
+# Trust 1 hop of reverse-proxy headers in production / Render so rate-limiting & audit logs use real client IPs
+if os.environ.get('FLASK_ENV', '').lower() == 'production' or os.environ.get('RENDER'):
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 # Create required folders outside public static/
 for _folder in [cfg.UPLOAD_FOLDER, cfg.REPORTS_FOLDER, cfg.BACKUPS_FOLDER]:
@@ -105,6 +111,7 @@ def add_security_headers(response):
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
     response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()'
+    response.headers['Cross-Origin-Opener-Policy'] = 'same-origin'
     response.headers['Content-Security-Policy'] = (
         "default-src 'self'; "
         "script-src 'self' https://cdn.jsdelivr.net https://unpkg.com; "
@@ -158,6 +165,21 @@ if not app.secret_key:
     if os.environ.get('FLASK_ENV', '').lower() == 'production':
         raise RuntimeError("CRITICAL: FLASK_SECRET_KEY environment variable is missing in production!")
     app.secret_key = secrets.token_hex(32)
+
+# Constant-time login dummy hash to prevent timing-based username enumeration
+_DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_urlsafe(32))
+
+def _hash_ephemeral_token(raw_value: str) -> str:
+    """Hash OTP codes & password reset tokens with HMAC-SHA256 before storing in SQLite."""
+    key = (app.secret_key or '').encode('utf-8')
+    return hmac.new(key, str(raw_value).encode('utf-8'), hashlib.sha256).hexdigest()
+
+def _verify_ephemeral_token(stored_value: str, provided_value: str) -> bool:
+    """Verify HMAC-SHA256 hashed OTP/reset token in constant time."""
+    if not stored_value or not provided_value:
+        return False
+    expected_hash = _hash_ephemeral_token(provided_value)
+    return hmac.compare_digest(str(stored_value), expected_hash)
 
 EVIDENCE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'instance', 'evidence')
 os.makedirs(EVIDENCE_DIR, exist_ok=True)
@@ -233,14 +255,22 @@ def security_request_guard():
     if not request.path.startswith('/api/'):
         return None
 
-    # Validate Origin header on state-changing requests to block cross-origin CSRF
+    # Validate Origin header on state-changing requests to block cross-origin CSRF (including Origin: null)
     if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
         origin = request.headers.get('Origin')
-        if origin:
+        if origin is not None:
             parsed_origin = urlparse(origin)
-            if parsed_origin.netloc and parsed_origin.netloc.lower() != request.host.lower():
+            if not parsed_origin.netloc or parsed_origin.netloc.lower() != request.host.lower():
                 log_security_event('CSRF_ORIGIN_BLOCKED', 'High', f'Cross-origin {request.method} blocked from {origin}', request.remote_addr or 'unknown')
                 return jsonify({'ok': False, 'error': {'code': 'CSRF_FORBIDDEN', 'message': 'Cross-origin request blocked.'}}), 403
+
+    # Enforce CSRF on logout when a session is active to prevent forced-logout CSRF
+    if request.path == '/api/auth/logout' and request.method == 'POST' and session.get('user_id'):
+        expected_csrf = session.get('csrf_token', '')
+        provided_csrf = (request.headers.get('X-CSRF-Token') or '').strip()
+        if not expected_csrf or not provided_csrf or not secrets.compare_digest(expected_csrf, provided_csrf):
+            log_security_event('CSRF_TOKEN_INVALID', 'High', 'Invalid/missing CSRF token on POST /api/auth/logout', request.remote_addr or 'unknown')
+            return jsonify({'ok': False, 'error': {'code': 'CSRF_INVALID', 'message': 'Invalid or missing CSRF token. Refresh the page and retry.'}}), 403
 
     # Default-deny authentication on all non-public /api/* routes (ST-BB-001)
     if request.path not in _PUBLIC_API_PATHS:
@@ -525,7 +555,8 @@ def api_login():
     cursor.execute('SELECT * FROM users WHERE username = ?', (username,))
     user = cursor.fetchone()
 
-    if not user or not check_password_hash(user['password_hash'], password):
+    pw_valid = check_password_hash(user['password_hash'] if user else _DUMMY_PASSWORD_HASH, password)
+    if not user or not pw_valid:
         record_failed_attempt(acct_throttle_key, max_attempts=5, lockout_seconds=60, window_seconds=300)
         record_failed_attempt(ip_throttle_key, max_attempts=20, lockout_seconds=300, window_seconds=300)
         log_security_event('LOGIN_FAILED', 'Medium', f'Failed login attempt for username: {username}', client_ip)
@@ -548,6 +579,7 @@ def api_login():
         has_email = bool(user['email'])
         session.clear()
         session['pending_mfa_user_id'] = user['id']
+        session['pending_mfa_exp'] = time.time() + 600
         csrf_tok = _ensure_csrf_token()
         return jsonify({
             'ok': True,
@@ -602,8 +634,11 @@ def mask_email(email: str) -> str:
 @app.route('/api/auth/login/send-otp', methods=['POST'])
 def api_login_send_otp():
     uid = session.get('pending_mfa_user_id')
-    if not uid:
-        return jsonify({'ok': False, 'error': {'code': 'NO_PENDING_MFA', 'message': 'No pending MFA login session.'}}), 400
+    mfa_exp = session.get('pending_mfa_exp', 0)
+    if not uid or (mfa_exp and time.time() > mfa_exp):
+        session.pop('pending_mfa_user_id', None)
+        session.pop('pending_mfa_exp', None)
+        return jsonify({'ok': False, 'error': {'code': 'NO_PENDING_MFA', 'message': 'MFA login session expired. Please log in again.'}}), 400
 
     client_ip = request.remote_addr or 'unknown'
     cd_key = f"otp_cd:login:{uid}"
@@ -624,9 +659,10 @@ def api_login_send_otp():
         return jsonify({'ok': False, 'error': {'code': 'NO_EMAIL', 'message': 'No email configured for this account.'}}), 400
 
     otp_code = f"{secrets.randbelow(1000000):06d}"
+    otp_hash = _hash_ephemeral_token(otp_code)
     expires_at = datetime.utcnow() + timedelta(minutes=10)
     cursor.execute('UPDATE otp_codes SET used = 1 WHERE user_id = ? AND used = 0', (user['id'],))
-    cursor.execute('INSERT INTO otp_codes (user_id, code, expires_at, attempts) VALUES (?, ?, ?, 0)', (user['id'], otp_code, expires_at.isoformat()))
+    cursor.execute('INSERT INTO otp_codes (user_id, code, expires_at, attempts) VALUES (?, ?, ?, 0)', (user['id'], otp_hash, expires_at.isoformat()))
     conn.commit()
     conn.close()
 
@@ -642,8 +678,11 @@ def api_login_send_otp():
 @app.route('/api/auth/login/mfa', methods=['POST'])
 def api_login_mfa():
     uid = session.get('pending_mfa_user_id')
-    if not uid:
-        return jsonify({'ok': False, 'error': {'code': 'NO_PENDING_MFA', 'message': 'No pending MFA login session.'}}), 400
+    mfa_exp = session.get('pending_mfa_exp', 0)
+    if not uid or (mfa_exp and time.time() > mfa_exp):
+        session.pop('pending_mfa_user_id', None)
+        session.pop('pending_mfa_exp', None)
+        return jsonify({'ok': False, 'error': {'code': 'NO_PENDING_MFA', 'message': 'MFA login session expired. Please log in again.'}}), 400
 
     client_ip = request.remote_addr or 'unknown'
     mfa_key = f"mfa_verify:{client_ip}:{uid}"
@@ -676,7 +715,7 @@ def api_login_mfa():
         otp_row = cursor.fetchone()
         if otp_row:
             is_not_expired = datetime.fromisoformat(otp_row['expires_at']) > datetime.utcnow()
-            if is_not_expired and hmac.compare_digest(str(otp_row['code']), code):
+            if is_not_expired and _verify_ephemeral_token(otp_row['code'], code):
                 verified = True
                 cursor.execute('UPDATE otp_codes SET used = 1 WHERE id = ?', (otp_row['id'],))
                 conn.commit()
@@ -728,11 +767,19 @@ def api_mfa_toggle():
     if enable and not (row['totp_secret'] or row['email']):
         conn.close()
         return jsonify({'ok': False, 'error': {'code': 'NO_MFA_METHOD', 'message': 'Connect Google Authenticator or add an email first before enabling MFA.'}}), 400
-    # Require password re-authentication before disabling MFA (ST-BB-008)
+    # Require password re-authentication before disabling MFA (ST-BB-008) with brute-force throttling
     if not enable:
+        reauth_key = f"reauth:{request.remote_addr or 'unknown'}:{user_id}"
+        allowed, retry_in = check_throttle(reauth_key, window_seconds=900)
+        if not allowed:
+            conn.close()
+            return jsonify({'ok': False, 'error': {'code': 'TOO_MANY_REQUESTS', 'message': f'Too many failed password attempts. Try again in {retry_in} seconds.'}}), 429
         if not current_password or not check_password_hash(row['password_hash'], current_password):
             conn.close()
+            if current_password:
+                record_failed_attempt(reauth_key, max_attempts=5, lockout_seconds=900, window_seconds=900)
             return jsonify({'ok': False, 'error': {'code': 'REAUTH_REQUIRED', 'message': 'Current password is required to disable MFA.'}}), 403
+        clear_throttle(reauth_key)
     new_ver = (row['session_version'] or 1) + 1
     cursor.execute('UPDATE users SET mfa_enabled = ?, session_version = ? WHERE id = ?', (1 if enable else 0, new_ver, user_id))
     conn.commit()
@@ -792,6 +839,11 @@ def api_change_password():
     user_id = session.get('user_id')
     username = session.get('username', 'unknown')
     client_ip = request.remote_addr or 'unknown'
+    pw_key = f"chg_pwd:{client_ip}:{user_id}"
+    allowed, retry_in = check_throttle(pw_key, window_seconds=900)
+    if not allowed:
+        return jsonify({'ok': False, 'error': {'code': 'TOO_MANY_REQUESTS', 'message': f'Too many failed password attempts. Try again in {retry_in} seconds.'}}), 429
+
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,))
@@ -799,6 +851,7 @@ def api_change_password():
 
     if not user or not check_password_hash(user['password_hash'], current_password):
         conn.close()
+        record_failed_attempt(pw_key, max_attempts=5, lockout_seconds=900, window_seconds=900)
         return jsonify({
             'ok': False,
             'error': {
@@ -806,6 +859,7 @@ def api_change_password():
                 'message': 'Current password is incorrect.'
             }
         }), 401
+    clear_throttle(pw_key)
 
     # Enforce 5-password history policy consistently (ST-BB-008)
     if check_password_hash(user['password_hash'], new_password):
@@ -1161,11 +1215,19 @@ def api_mfa_setup():
     if not row:
         conn.close()
         return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'User not found.'}}), 404
-    # Require password re-auth when rotating an already enrolled TOTP secret (ST-BB-008)
+    # Require password re-auth when rotating an already enrolled TOTP secret (ST-BB-008) with throttling
     if row['totp_secret']:
+        reauth_key = f"reauth:{request.remote_addr or 'unknown'}:{user_id}"
+        allowed, retry_in = check_throttle(reauth_key, window_seconds=900)
+        if not allowed:
+            conn.close()
+            return jsonify({'ok': False, 'error': {'code': 'TOO_MANY_REQUESTS', 'message': f'Too many failed password attempts. Try again in {retry_in} seconds.'}}), 429
         if not current_password or not check_password_hash(row['password_hash'], current_password):
             conn.close()
+            if current_password:
+                record_failed_attempt(reauth_key, max_attempts=5, lockout_seconds=900, window_seconds=900)
             return jsonify({'ok': False, 'error': {'code': 'REAUTH_REQUIRED', 'message': 'Current password is required to reconfigure Google Authenticator.'}}), 403
+        clear_throttle(reauth_key)
 
     secret = generate_totp_secret()
     # Stage in pending_totp_secret until verified; do not overwrite active totp_secret prematurely (ST-BB-008)
@@ -1233,11 +1295,19 @@ def api_mfa_email():
         return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'User not found.'}}), 404
 
     existing_email = (row['email'] or '').strip()
-    # Require password re-auth when changing an already configured 2FA email (ST-BB-008)
+    # Require password re-auth when changing an already configured 2FA email (ST-BB-008) with throttling
     if existing_email and existing_email.lower() != email.lower():
+        reauth_key = f"reauth:{request.remote_addr or 'unknown'}:{user_id}"
+        allowed, retry_in = check_throttle(reauth_key, window_seconds=900)
+        if not allowed:
+            conn.close()
+            return jsonify({'ok': False, 'error': {'code': 'TOO_MANY_REQUESTS', 'message': f'Too many failed password attempts. Try again in {retry_in} seconds.'}}), 429
         if not current_password or not check_password_hash(row['password_hash'], current_password):
             conn.close()
+            if current_password:
+                record_failed_attempt(reauth_key, max_attempts=5, lockout_seconds=900, window_seconds=900)
             return jsonify({'ok': False, 'error': {'code': 'REAUTH_REQUIRED', 'message': 'Current password is required to update your 2FA email.'}}), 403
+        clear_throttle(reauth_key)
 
     cursor.execute('UPDATE users SET email = ? WHERE id = ?', (email, user_id))
     conn.commit()
@@ -1341,7 +1411,7 @@ def api_forgot_password_verify_code():
         otp_row = cursor.fetchone()
         if otp_row:
             not_expired = datetime.fromisoformat(otp_row['expires_at']) > datetime.utcnow()
-            if not_expired and hmac.compare_digest(str(otp_row['code']), code):
+            if not_expired and _verify_ephemeral_token(otp_row['code'], code):
                 verified = True
                 cursor.execute('UPDATE otp_codes SET used = 1 WHERE id = ?', (otp_row['id'],))
             else:
@@ -1358,13 +1428,14 @@ def api_forgot_password_verify_code():
         record_failed_attempt(verify_user_key, max_attempts=10, lockout_seconds=900, window_seconds=900)
         return jsonify({'ok': False, 'error': {'code': 'INVALID_CODE', 'message': 'Wrong or expired 6-digit verification code.'}}), 400
 
-    # Issue a verified reset token valid for 15 minutes so TOTP/OTP does not expire while typing the new password
+    # Issue a verified reset token valid for 15 minutes; store only its HMAC-SHA256 hash in SQLite
     reset_token = secrets.token_urlsafe(32)
+    reset_token_hash = _hash_ephemeral_token(reset_token)
     expires_at = datetime.utcnow() + timedelta(minutes=15)
     cursor.execute('UPDATE password_reset_tokens SET used = 1 WHERE user_id = ? AND used = 0', (user['id'],))
     cursor.execute(
         'INSERT INTO password_reset_tokens (user_id, token, method, expires_at, used) VALUES (?, ?, ?, ?, 0)',
-        (user['id'], reset_token, method, expires_at.isoformat())
+        (user['id'], reset_token_hash, method, expires_at.isoformat())
     )
     conn.commit()
     conn.close()
@@ -1396,6 +1467,12 @@ def api_forgot_password_request():
         return jsonify({'ok': False, 'error': {'code': 'FORBIDDEN', 'message': 'While logged in, you can only reset your own password.'}}), 403
 
     client_ip = request.remote_addr or 'unknown'
+    req_ip_key = f"fp_req_ip:{client_ip}"
+    allowed, retry_in = check_throttle(req_ip_key, window_seconds=300)
+    if not allowed:
+        return jsonify({'ok': False, 'error': {'code': 'TOO_MANY_REQUESTS', 'message': f'Too many password recovery requests. Try again in {retry_in} seconds.'}}), 429
+    record_failed_attempt(req_ip_key, max_attempts=15, lockout_seconds=300, window_seconds=300)
+
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute('SELECT id, username, email, totp_secret, mfa_enabled FROM users WHERE username = ?', (username,))
@@ -1430,9 +1507,10 @@ def api_forgot_password_request():
             return jsonify({'ok': False, 'error': {'code': 'RATE_LIMIT_EXCEEDED', 'message': 'Hourly OTP limit reached. Please try again later.'}}), 429
 
         otp_code = f"{secrets.randbelow(1000000):06d}"
+        otp_hash = _hash_ephemeral_token(otp_code)
         expires_at = datetime.utcnow() + timedelta(minutes=10)
         cursor.execute('UPDATE otp_codes SET used = 1 WHERE user_id = ? AND used = 0', (user['id'],))
-        cursor.execute('INSERT INTO otp_codes (user_id, code, expires_at, attempts) VALUES (?, ?, ?, 0)', (user['id'], otp_code, expires_at.isoformat()))
+        cursor.execute('INSERT INTO otp_codes (user_id, code, expires_at, attempts) VALUES (?, ?, ?, 0)', (user['id'], otp_hash, expires_at.isoformat()))
         conn.commit()
         conn.close()
 
@@ -1469,6 +1547,12 @@ def api_forgot_password_reset():
     if not valid:
         return jsonify({'ok': False, 'error': {'code': 'WEAK_PASSWORD', 'message': msg}}), 400
 
+    client_ip = request.remote_addr or 'unknown'
+    reset_key = f"fp_reset:{client_ip}:{username.lower()}"
+    allowed, retry_in = check_throttle(reset_key, window_seconds=900)
+    if not allowed:
+        return jsonify({'ok': False, 'error': {'code': 'TOO_MANY_REQUESTS', 'message': f'Too many reset attempts. Try again in {retry_in} seconds.'}}), 429
+
     if not reset_token:
         return jsonify({'ok': False, 'error': {'code': 'INVALID_CODE', 'message': 'Verification session expired or invalid. Please verify again.'}}), 400
 
@@ -1479,16 +1563,20 @@ def api_forgot_password_reset():
     user = cursor.fetchone()
     if not user:
         conn.close()
-        return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'User not found.'}}), 404
+        record_failed_attempt(reset_key, max_attempts=5, lockout_seconds=900, window_seconds=900)
+        return jsonify({'ok': False, 'error': {'code': 'INVALID_CODE', 'message': 'Verification session expired or invalid. Please verify again.'}}), 400
 
+    reset_token_hash = _hash_ephemeral_token(reset_token)
     cursor.execute(
         'SELECT id, method, expires_at FROM password_reset_tokens WHERE user_id = ? AND token = ? AND used = 0 ORDER BY id DESC LIMIT 1',
-        (user['id'], reset_token)
+        (user['id'], reset_token_hash)
     )
     tok_row = cursor.fetchone()
     if not tok_row or datetime.fromisoformat(tok_row['expires_at']) <= datetime.utcnow():
         conn.close()
+        record_failed_attempt(reset_key, max_attempts=5, lockout_seconds=900, window_seconds=900)
         return jsonify({'ok': False, 'error': {'code': 'INVALID_CODE', 'message': 'Verification session expired or invalid. Please verify again.'}}), 400
+    clear_throttle(reset_key)
 
     # Check last 5 passwords (current + last 4 in history)
     if check_password_hash(user['password_hash'], new_password):
@@ -2600,6 +2688,19 @@ def upload_investigation_evidence(id):
                 'message': 'The uploaded CSV file is empty.'
             }
         }), 400
+
+    # Reject binary/null-byte payloads disguised as .csv
+    sample_bytes = file.stream.read(4096)
+    file.stream.seek(0)
+    if b'\x00' in sample_bytes:
+        conn.close()
+        return jsonify({
+            'ok': False,
+            'error': {
+                'code': 'UNSUPPORTED_MEDIA_TYPE',
+                'message': 'Binary file content rejected. Only plain-text CSV files are allowed.'
+            }
+        }), 415
         
     try:
         # Calculate SHA-256 hash from original bytes
@@ -2832,7 +2933,7 @@ def report_preview(run_id):
 
 # TASK 4 — PDF Report Generator
 @app.route('/api/investigations/<int:run_id>/reports', methods=['POST'])
-@login_required
+@role_required(ANALYST_ROLES)
 def generate_report(run_id):
     client_ip = request.remote_addr or 'unknown'
     if not check_rate_limit(f"{client_ip}:pdf_report", limit_seconds=2.0):
@@ -2961,6 +3062,7 @@ def generate_report(run_id):
 
 # TASK 5 — CSV Export: Events
 @app.route('/api/investigations/<int:run_id>/exports/events', methods=['GET'])
+@role_required(ANALYST_ROLES)
 def export_events(run_id):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -3003,6 +3105,7 @@ def export_events(run_id):
 
 # TASK 5 — CSV Export: Findings / Detections
 @app.route('/api/investigations/<int:run_id>/exports/findings', methods=['GET'])
+@role_required(ANALYST_ROLES)
 def export_findings(run_id):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -3043,6 +3146,7 @@ def export_findings(run_id):
 
 # TASK 5 — CSV Export: Evidence Metadata
 @app.route('/api/investigations/<int:run_id>/exports/evidence', methods=['GET'])
+@role_required(ANALYST_ROLES)
 def export_evidence(run_id):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -3081,6 +3185,7 @@ def export_evidence(run_id):
 
 # TASK 6 — Audit Trail: Get Activity History
 @app.route('/api/investigations/<int:run_id>/activity', methods=['GET'])
+@role_required(ANALYST_ROLES)
 def get_activity(run_id):
     action_type = request.args.get('action_type', '').strip()
     date_from   = request.args.get('date_from', '').strip()
@@ -3114,6 +3219,7 @@ def get_activity(run_id):
 
 # TASK 6 — Audit Trail: Get all activity (all runs)
 @app.route('/api/activity', methods=['GET'])
+@role_required(ANALYST_ROLES)
 def get_all_activity():
     client_ip = request.remote_addr or 'unknown'
     if not check_rate_limit(f"{client_ip}:activity", limit_seconds=0.15):
@@ -3156,6 +3262,7 @@ def get_all_activity():
 
 # SHA-256 Evidence Verification (SECURITY-4 Section 3 & 15, ST-RT-005 POST-only)
 @app.route('/api/investigations/<int:run_id>/verify-integrity', methods=['POST'])
+@role_required(ANALYST_ROLES)
 def verify_evidence_integrity(run_id):
     conn = get_db_connection()
     cursor = conn.cursor()

@@ -423,7 +423,7 @@ async function loadInvestigations(force = false) {
       <tr class="clickable-row" data-id="${inv.id}" style="cursor: pointer;">
         <td><strong style="color: #22d3ee;">${escapeHtml(inv.investigation_uid)}</strong></td>
         <td>${escapeHtml(inv.title)}</td>
-        <td><span class="status-pill status-${inv.status.toLowerCase().replace(/\s+/g, '-')}">${escapeHtml(inv.status)}</span></td>
+        <td><span class="status-pill status-${String(inv.status || '').toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '')}">${escapeHtml(inv.status)}</span></td>
         <td style="font-size: 12px; color: #8a99ad;">${escapeHtml(inv.created_at)}</td>
         <td><span style="background: rgba(34,211,238,0.1); color: #22d3ee; padding: 2px 8px; border-radius: 4px; font-weight: 500;">${inv.evidence_count} files</span></td>
         <td><span style="background: rgba(239,68,68,0.1); color: #f87171; padding: 2px 8px; border-radius: 4px; font-weight: 500;">${inv.findings_count} findings</span></td>
@@ -2991,7 +2991,7 @@ document.addEventListener('DOMContentLoaded', () => {
           </div>
         ` : ''}
         <div id="mfaEmailSendRow" style="display:${selectedMethod === 'email' ? 'block' : 'none'};margin-bottom:12px;">
-          <button type="button" class="btn secondary" id="mfaSendEmailBtn" style="width:100%;justify-content:center;font-size:12.5px;">Send OTP${maskedEmail ? ` (${maskedEmail})` : ''}</button>
+          <button type="button" class="btn secondary" id="mfaSendEmailBtn" style="width:100%;justify-content:center;font-size:12.5px;">Send OTP${maskedEmail ? ` (${escapeHtml(maskedEmail)})` : ''}</button>
         </div>
         <div id="loginMfaStatus" class="st-status-pill"></div>
         <input type="text" id="loginMfaCodeInput" autocomplete="off" class="st-clean-input" placeholder="6-digit code" maxlength="6" style="margin-bottom:16px;letter-spacing:2px;" />
