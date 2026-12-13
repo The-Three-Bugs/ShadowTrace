@@ -10,7 +10,7 @@ import hashlib
 import secrets
 from functools import wraps
 from datetime import datetime, timedelta
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 from flask import Flask, render_template, request, jsonify, send_file, Response, session, g
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -960,6 +960,30 @@ def verify_totp_step(secret, code, last_step=0, interval=30):
 def verify_totp(secret, code):
     return verify_totp_step(secret, code, last_step=0) is not None
 
+def generate_qr_svg_data_uri(data: str) -> str:
+    """Generate a scannable QR code as a base64 SVG data URI locally (no external API)."""
+    from reportlab.graphics.barcode import qr as rl_qr
+    widget = rl_qr.QrCodeWidget(data, barLevel='M')
+    widget.qr.make()
+    count = widget.qr.getModuleCount()
+    quiet = 4
+    size = count + quiet * 2
+    path_parts = [
+        f"M{c + quiet},{r + quiet}h1v1h-1z"
+        for r in range(count)
+        for c in range(count)
+        if widget.qr.isDark(r, c)
+    ]
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" '
+        f'shape-rendering="crispEdges">'
+        f'<rect width="{size}" height="{size}" fill="#ffffff"/>'
+        f'<path d="{"".join(path_parts)}" fill="#000000"/>'
+        f'</svg>'
+    )
+    encoded = base64.b64encode(svg.encode('utf-8')).decode('ascii')
+    return f"data:image/svg+xml;base64,{encoded}"
+
 def send_otp_email(to_email, username, otp_code):
     import json as _json
     import urllib.request
@@ -1145,8 +1169,10 @@ def api_mfa_setup():
     cursor.execute('UPDATE users SET pending_totp_secret = ? WHERE id = ?', (secret, user_id))
     conn.commit()
     conn.close()
-    otpauth_uri = f"otpauth://totp/ShadowTrace:{username}?secret={secret}&issuer=ShadowTrace"
-    return jsonify({'ok': True, 'data': {'secret': secret, 'otpauth_uri': otpauth_uri}})
+    label = quote(f"ShadowTrace:{username}", safe=':')
+    otpauth_uri = f"otpauth://totp/{label}?secret={secret}&issuer=ShadowTrace"
+    qr_code = generate_qr_svg_data_uri(otpauth_uri)
+    return jsonify({'ok': True, 'data': {'secret': secret, 'otpauth_uri': otpauth_uri, 'qr_code': qr_code}})
 
 
 @app.route('/api/auth/mfa/verify', methods=['POST'])

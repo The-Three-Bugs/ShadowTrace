@@ -3098,9 +3098,19 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
           }
           if (res.ok && json.ok) {
+            const qrImg = $('mfaQrImg');
+            const qrWrap = $('mfaQrWrap');
+            if (qrImg && json.data.qr_code) {
+              qrImg.src = json.data.qr_code;
+              if (qrWrap) qrWrap.style.display = 'flex';
+            } else if (qrWrap) {
+              qrWrap.style.display = 'none';
+            }
             $('mfaSecretText').textContent = json.data.secret;
+            const codeInput = $('mfaVerifyCodeInput');
+            if (codeInput) codeInput.value = '';
             $('mfaSetupBox').style.display = 'block';
-            toast('info', 'Key Ready', 'Add this key in Google Authenticator and verify.');
+            toast('info', 'QR Code Ready', 'Scan the QR code or enter the key in Google Authenticator and verify.');
           } else {
             toast('error', 'MFA Error', json.error?.message || 'Could not start MFA setup.');
           }
