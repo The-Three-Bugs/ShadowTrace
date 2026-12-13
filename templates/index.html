@@ -881,6 +881,23 @@
                   <button type="button" class="btn primary" id="verifyMfaBtn">Verify &amp; Enable</button>
                 </div>
               </div>
+
+              <!-- Email OTP 2FA Method -->
+              <form id="mfaEmailForm" autocomplete="off" style="margin-top:14px;padding-top:14px;border-top:1px dashed rgba(148,163,184,0.18);">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;">
+                  <label class="modal-label" for="mfaEmailInput" style="margin:0;">Email OTP (2FA Method)</label>
+                  <span id="mfaEmailStatusBadge" style="font-size:11px;font-weight:600;color:var(--txt-2);">Not set</span>
+                </div>
+                <div style="display:flex;gap:10px;">
+                  <div class="neu-input-wrap" style="flex:1;">
+                    <i data-lucide="mail" class="input-icon"></i>
+                    <input type="email" id="mfaEmailInput" class="neu-input" placeholder="Enter email for 2FA OTP" maxlength="120" required />
+                  </div>
+                  <button type="submit" class="btn secondary" id="saveMfaEmailBtn" style="white-space:nowrap;">
+                    <i data-lucide="save"></i> Save Email
+                  </button>
+                </div>
+              </form>
             </div>
           </div>
         </div>

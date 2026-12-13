@@ -2481,6 +2481,18 @@ function updateAuthUI(user) {
       toggleMfaBtn.classList.toggle('primary', enabled);
       if (toggleMfaLabel) toggleMfaLabel.textContent = enabled ? 'Disable MFA' : 'Enable MFA';
     }
+    const mfaEmailInput = $('mfaEmailInput');
+    const mfaEmailBadge = $('mfaEmailStatusBadge');
+    if (mfaEmailInput) mfaEmailInput.value = user.email || '';
+    if (mfaEmailBadge) {
+      if (user.email) {
+        mfaEmailBadge.textContent = 'Configured';
+        mfaEmailBadge.style.color = '#22d3ee';
+      } else {
+        mfaEmailBadge.textContent = 'Not set';
+        mfaEmailBadge.style.color = 'var(--txt-2)';
+      }
+    }
   } else {
     if (topbarUser) topbarUser.textContent = 'Guest';
     if (topbarRole) topbarRole.textContent = 'Unauthenticated';
@@ -2652,10 +2664,12 @@ function openEditSocUserModal(userId, username, email, role, isSelf) {
         toast('success', 'User Updated', `Saved changes for ${json.data.username}.`);
         if (isSelf && currentUser) {
           currentUser.username = json.data.username;
+          currentUser.email = json.data.email || '';
           updateAuthUI(currentUser);
         }
         overlay.remove();
-        loadRbacUsers();
+        window.stCache.invalidate('rbac:');
+        loadRbacUsers(true);
       } else {
         setBtnLoading(saveBtn, false);
         toast('error', 'Update Failed', json.error?.message || 'Could not update user.');
@@ -3152,6 +3166,59 @@ document.addEventListener('DOMContentLoaded', () => {
       } finally {
         setBtnLoading(verifyMfaBtn, false);
       }
+    });
+  }
+
+  // 2FA Email OTP Setup (saves to users table & syncs User Management table)
+  const mfaEmailForm = $('mfaEmailForm');
+  const saveMfaEmailBtn = $('saveMfaEmailBtn');
+  if (mfaEmailForm) {
+    mfaEmailForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const emailInput = $('mfaEmailInput');
+      const email = emailInput ? emailInput.value.trim() : '';
+      if (!email) {
+        toast('error', 'Invalid Email', 'Please enter a valid email address.');
+        return;
+      }
+      const submitEmail = async (currentPassword = '') => {
+        setBtnLoading(saveMfaEmailBtn, true, 'Saving…');
+        try {
+          const res = await fetch('/api/auth/mfa/email', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, current_password: currentPassword })
+          });
+          const json = await res.json();
+          setBtnLoading(saveMfaEmailBtn, false);
+          if (res.status === 403 && json.error?.code === 'REAUTH_REQUIRED' && !currentPassword) {
+            const pwd = await promptPasswordReauth('Update 2FA Email', 'Enter your current password to change your 2FA email address.');
+            if (pwd) return submitEmail(pwd);
+            return;
+          }
+          if (res.ok && json.ok) {
+            const savedEmail = json.data.email || email;
+            if (currentUser) currentUser.email = savedEmail;
+            if (currentActiveUser) currentActiveUser.email = savedEmail;
+            const badge = $('mfaEmailStatusBadge');
+            if (badge) {
+              badge.textContent = 'Configured';
+              badge.style.color = '#22d3ee';
+            }
+            window.stCache.invalidate('rbac:');
+            if (currentActiveUser && (currentActiveUser.role === 'Admin' || currentActiveUser.role === 'Administrator')) {
+              loadRbacUsers(true);
+            }
+            toast('success', '2FA Email Saved', `${savedEmail} is now saved for Email OTP 2FA.`);
+          } else {
+            toast('error', 'Email Error', json.error?.message || 'Could not save 2FA email.');
+          }
+        } catch (err) {
+          setBtnLoading(saveMfaEmailBtn, false);
+          toast('error', 'Error', 'Failed to communicate with server.');
+        }
+      };
+      submitEmail();
     });
   }
 

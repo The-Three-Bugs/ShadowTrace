@@ -39,6 +39,7 @@ ALLOWED_EXTENSIONS = {'csv'}
 ADMIN_ROLES = ('Admin', 'Administrator')
 ANALYST_ROLES = ('Admin', 'Administrator', 'Analyst')
 USERNAME_REGEX = re.compile(r'^[A-Za-z0-9._-]{3,32}$')
+EMAIL_REGEX = re.compile(r'^[^\s@]+@[^\s@]+\.[^\s@]{2,}$')
 
 _PUBLIC_API_PATHS = frozenset({
     '/api/auth/login',
@@ -581,6 +582,7 @@ def api_login():
                 'id': user['id'],
                 'username': user['username'],
                 'role': user['role'],
+                'email': user['email'] or '',
                 'mfa_enabled': bool(user['mfa_enabled'])
             }
         }
@@ -704,7 +706,7 @@ def api_login_mfa():
         'ok': True,
         'data': {
             'csrf_token': csrf_tok,
-            'user': {'id': user['id'], 'username': user['username'], 'role': user['role'], 'mfa_enabled': True}
+            'user': {'id': user['id'], 'username': user['username'], 'role': user['role'], 'email': user['email'] or '', 'mfa_enabled': True}
         }
     })
 
@@ -913,6 +915,7 @@ def api_me():
                 'id': session.get('user_id'),
                 'username': session.get('username'),
                 'role': role,
+                'email': (user['email'] or '') if user else '',
                 'mfa_enabled': bool(user['mfa_enabled']) if user else False,
                 'permissions': SOC_ROLE_PERMISSIONS.get(role, SOC_ROLE_PERMISSIONS['Viewer'])
             }
@@ -1209,6 +1212,38 @@ def api_mfa_verify():
     session['session_version'] = new_ver
     log_security_event('MFA_ENABLED', 'Low', f'User {session.get("username")} enabled Google Authenticator MFA', client_ip)
     return jsonify({'ok': True, 'data': {'mfa_enabled': True}})
+
+
+@app.route('/api/auth/mfa/email', methods=['POST'])
+@login_required
+def api_mfa_email():
+    data = request.get_json(silent=True) or {}
+    email = (data.get('email') or '').strip()
+    current_password = (data.get('current_password') or '').strip()
+    if not email or len(email) > 120 or not EMAIL_REGEX.match(email):
+        return jsonify({'ok': False, 'error': {'code': 'INVALID_EMAIL', 'message': 'Please enter a valid email address.'}}), 400
+
+    user_id = session.get('user_id')
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT password_hash, email FROM users WHERE id = ?', (user_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        return jsonify({'ok': False, 'error': {'code': 'NOT_FOUND', 'message': 'User not found.'}}), 404
+
+    existing_email = (row['email'] or '').strip()
+    # Require password re-auth when changing an already configured 2FA email (ST-BB-008)
+    if existing_email and existing_email.lower() != email.lower():
+        if not current_password or not check_password_hash(row['password_hash'], current_password):
+            conn.close()
+            return jsonify({'ok': False, 'error': {'code': 'REAUTH_REQUIRED', 'message': 'Current password is required to update your 2FA email.'}}), 403
+
+    cursor.execute('UPDATE users SET email = ? WHERE id = ?', (email, user_id))
+    conn.commit()
+    conn.close()
+    log_security_event('MFA_EMAIL_UPDATED', 'Low', f'User {session.get("username")} updated 2FA email address', request.remote_addr or 'unknown')
+    return jsonify({'ok': True, 'data': {'email': email}})
 
 
 @app.route('/api/auth/forgot-password/lookup', methods=['POST'])
